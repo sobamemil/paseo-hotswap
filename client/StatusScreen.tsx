@@ -3,7 +3,7 @@ import { Pressable, Text, View } from "react-native";
 import { useRpc, useSettings, useTranslation, type PluginHostProps, type PluginScreenProps } from "@getpaseo/plugin/client";
 import {
   Icon, Loading, Modal, ProviderIcon, ScrollView, SettingsAction, SettingsCard, SettingsInput,
-  SettingsRow, SettingsSection, SettingsSelect, useToast,
+  SettingsRow, SettingsSelect, useToast,
 } from "@getpaseo/plugin/client/ui";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import {
@@ -12,7 +12,7 @@ import {
 } from "../shared/rpc";
 import { routerSettings } from "../shared/settings";
 import {
-  candidateKey, resolveFriendlyDisplay, type CandidateHealth, type CatalogProvider,
+  candidateKey, resolveFriendlyDisplay, type CandidateHealth, type CatalogProvider, type RoutingEventKind,
 } from "../shared/types";
 import { routerKey, useCatalog, useRouterState } from "./RouterPill";
 import { RouteLine } from "./TimelineNotice";
@@ -21,6 +21,7 @@ import { formatCountdown, friendlyReason, messages } from "./i18n";
 export { useCatalog } from "./RouterPill";
 
 type Colors = PluginHostProps["theme"]["colors"];
+type Translate = ReturnType<typeof useTranslation<typeof messages.resources.en>>["t"];
 
 export function ActionButton({ colors, icon, title, onPress, disabled, tone = "normal" }: {
   colors: Colors; icon: string; title: string; onPress(): void;
@@ -32,13 +33,30 @@ export function ActionButton({ colors, icon, title, onPress, disabled, tone = "n
     <Pressable accessibilityRole="button" accessibilityLabel={title} disabled={disabled}
       accessibilityState={{ disabled: !!disabled }} onPress={onPress}
       style={({ pressed }) => ({
-        minHeight: 40, borderRadius: 10, borderWidth: 1, borderColor: tone === "primary" ? colors.accent : colors.border,
+        minHeight: 38, borderRadius: 9, borderWidth: 1, borderColor: tone === "primary" ? colors.accent : colors.border,
         backgroundColor: tone === "primary" ? colors.accent : colors.surface1,
         opacity: disabled ? 0.4 : pressed ? 0.7 : 1, paddingHorizontal: 12, paddingVertical: 8,
         flexDirection: "row", justifyContent: "center", alignItems: "center", gap: 6,
       })}>
       <Icon name={icon} color={color} size={15} />
       <Text style={{ color, fontWeight: "600", fontSize: 13, flexShrink: 1 }}>{title}</Text>
+    </Pressable>
+  );
+}
+
+export function ToolbarButton({ colors, icon, title, onPress, disabled }: {
+  colors: Colors; icon: string; title: string; onPress(): void; disabled?: boolean;
+}) {
+  return (
+    <Pressable accessibilityRole="button" accessibilityLabel={title} disabled={disabled}
+      accessibilityState={{ disabled: !!disabled }} onPress={onPress}
+      style={({ pressed }) => ({
+        minHeight: 34, borderRadius: 8, borderWidth: 1, borderColor: colors.border,
+        backgroundColor: colors.surface1, opacity: disabled ? 0.4 : pressed ? 0.7 : 1,
+        paddingHorizontal: 10, paddingVertical: 6, flexDirection: "row", alignItems: "center", gap: 6,
+      })}>
+      <Icon name={icon} color={colors.foreground} size={14} />
+      <Text style={{ color: colors.foreground, fontWeight: "500", fontSize: 13 }}>{title}</Text>
     </Pressable>
   );
 }
@@ -53,20 +71,22 @@ export function HealthLabel({ colors, health, disabled }: {
   const color = !status || status === "disabled" ? colors.foregroundMuted :
     status === "healthy" ? colors.statusSuccess : status === "cooldown" ? colors.statusWarning : colors.statusDanger;
   return (
-    <View style={{ gap: 4, flexShrink: 1 }}>
-      <View style={{ flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: 8 }}>
-        <Text style={{ color, fontSize: 13, fontWeight: "600" }}>
+    <View style={{ gap: 2, flexShrink: 1 }}>
+      <View style={{ flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: 6 }}>
+        <Text style={{ color, fontSize: 12, fontWeight: "600" }}>
           ● {statusLabel}
         </Text>
         {!disabled && health?.remainingPct != null && (
-          <Text style={{ backgroundColor: colors.surface2, color: colors.foreground, paddingVertical: 3,
-            paddingHorizontal: 8, borderRadius: 8, fontSize: 12 }}>
+          <Text style={{
+            backgroundColor: colors.surface2, color: colors.foreground, paddingVertical: 2,
+            paddingHorizontal: 7, borderRadius: 6, fontSize: 11, fontWeight: "600",
+          }}>
             {t("health.quota", { value: Math.round(health.remainingPct) })}
           </Text>
         )}
       </View>
       {!!detailText && detailText.trim().toLowerCase() !== statusLabel.trim().toLowerCase() && (
-        <Text style={{ color: colors.foregroundMuted, fontSize: 12 }}>{detailText}</Text>
+        <Text style={{ color: colors.foregroundMuted, fontSize: 11 }}>{detailText}</Text>
       )}
     </View>
   );
@@ -99,8 +119,10 @@ function ChoiceField({ label, items, value, onChange, optional }: {
         <SettingsSelect label={label} value={manual ? "custom" : value ? "id:" + value : "empty"}
           options={[
             { value: "empty", label: optional ? t("model.default") : t("model.choose") },
-            ...items.map(item => ({ value: "id:" + item.id,
-              label: item.label || item.id })),
+            ...items.map(item => ({
+              value: "id:" + item.id,
+              label: item.label || item.id,
+            })),
             { value: "custom", label: t("model.custom") },
           ]}
           onValueChange={option => {
@@ -182,7 +204,7 @@ function CooldownModal({ providers, onClose, apply, busy }: {
   );
 }
 
-function Simulator({ providers, colors, compact }: { providers: CatalogProvider[]; colors: Colors; compact: boolean }) {
+function SimulatorPanel({ providers, colors, compact }: { providers: CatalogProvider[]; colors: Colors; compact: boolean }) {
   const { t } = useTranslation(messages);
   const [choice, setChoice] = useState(emptyChoice);
   const testRoute = useRpc(testRouteRpc);
@@ -198,40 +220,75 @@ function Simulator({ providers, colors, compact }: { providers: CatalogProvider[
   const thinking = selectedModel?.thinkingOptions.find(o => o.id === result?.selectedThinkingOptionId)?.label
     || result?.selectedThinkingOptionId;
   return (
-    <SettingsSection title={t("sim.title")}>
-      <SettingsCard>
-        <ModelFields advanced choice={choice} providers={providers} onChange={next => { test.reset(); setChoice(next); }} />
-        <SettingsAction label={t("sim.run")} hint={t("sim.hint")}
-          actionLabel={test.isPending ? t("sim.pending") : t("sim.run")}
-          disabled={!choice.provider.trim() || !choice.model.trim() || test.isPending}
-          onPress={() => test.mutate(normalizeChoice(choice))} />
-        {result && (
-          <View style={{ padding: compact ? 12 : 18, backgroundColor: colors.surface1, gap: 10 }}>
-            <View style={{ flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: 8 }}>
-              <Text style={{ color: colors.foreground, backgroundColor: colors.surface2, borderRadius: 8,
-                paddingHorizontal: 9, paddingVertical: 4, fontWeight: "600" }}>
-                {t(`sim.${result.action}`)}
-              </Text>
-              {!!result.tierName && <Text style={{ color: colors.foregroundMuted }}>{result.tierName}</Text>}
-            </View>
-            <RouteLine providers={providers} colors={colors} compact={compact} from={result.requestedKey}
-              to={result.selectedProvider && result.selectedModel ? candidateKey(result.selectedProvider, result.selectedModel) : null} />
-            {!!mode && <Text style={{ color: colors.foreground }}>{t("model.mode")}: {mode}</Text>}
-            {!!thinking && <Text style={{ color: colors.foreground }}>{t("model.thinking")}: {thinking}</Text>}
-            {!!result.reason && <Text style={{ color: colors.foregroundMuted }}>{friendlyReason(result.reason, t)}</Text>}
-            {result.checked.length > 0 && <Text style={{ color: colors.foreground, fontWeight: "600" }}>{t("sim.checked")}</Text>}
-            {result.checked.map((check, index) => (
-              <View key={check.key + ":" + index} style={{ flexDirection: compact ? "column" : "row",
-                justifyContent: "space-between", gap: 6, borderTopColor: colors.border, borderTopWidth: 1, paddingTop: 8 }}>
-                <RouteLine from={check.key} to={null} providers={providers} colors={colors} compact={compact} />
-                <HealthLabel colors={colors} health={check} />
-              </View>
-            ))}
+    <View style={{
+      backgroundColor: colors.surface1, borderRadius: 14, borderWidth: 1,
+      borderColor: colors.border, overflow: "hidden",
+    }}>
+      <View style={{ paddingHorizontal: 16, paddingTop: 14, paddingBottom: 8, gap: 3 }}>
+        <Text style={{ fontSize: 15, fontWeight: "700", color: colors.foreground }}>{t("sim.title")}</Text>
+        <Text style={{ fontSize: 12, color: colors.foregroundMuted }}>{t("sim.hint")}</Text>
+      </View>
+      <ModelFields advanced choice={choice} providers={providers} onChange={next => { test.reset(); setChoice(next); }} />
+      <View style={{ paddingHorizontal: 16, paddingVertical: 12, borderTopWidth: 1, borderTopColor: colors.border }}>
+        <View style={{ alignSelf: compact ? "stretch" : "flex-start" }}>
+          <ActionButton colors={colors} tone="primary" icon="Play"
+            title={test.isPending ? t("sim.pending") : t("sim.run")}
+            disabled={!choice.provider.trim() || !choice.model.trim() || test.isPending}
+            onPress={() => test.mutate(normalizeChoice(choice))} />
+        </View>
+      </View>
+      {result && (
+        <View style={{
+          padding: 16, borderTopWidth: 1, borderTopColor: colors.border,
+          backgroundColor: colors.surface0, gap: 10,
+        }}>
+          <View style={{ flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: 8 }}>
+            <Text style={{
+              color: colors.foreground, backgroundColor: colors.surface2, borderRadius: 8,
+              paddingHorizontal: 9, paddingVertical: 4, fontSize: 12, fontWeight: "600",
+            }}>
+              {t(`sim.${result.action}`)}
+            </Text>
+            {!!result.tierName && <Text style={{ color: colors.foregroundMuted, fontSize: 13 }}>{result.tierName}</Text>}
           </View>
-        )}
-      </SettingsCard>
-    </SettingsSection>
+          <RouteLine providers={providers} colors={colors} compact={compact} from={result.requestedKey}
+            to={result.selectedProvider && result.selectedModel ? candidateKey(result.selectedProvider, result.selectedModel) : null} />
+          {!!mode && <Text style={{ color: colors.foreground, fontSize: 13 }}>{t("model.mode")}: {mode}</Text>}
+          {!!thinking && <Text style={{ color: colors.foreground, fontSize: 13 }}>{t("model.thinking")}: {thinking}</Text>}
+          {!!result.reason && <Text style={{ color: colors.foregroundMuted, fontSize: 12 }}>{friendlyReason(result.reason, t)}</Text>}
+          {result.checked.length > 0 && (
+            <Text style={{ color: colors.foreground, fontSize: 13, fontWeight: "600", marginTop: 2 }}>{t("sim.checked")}</Text>
+          )}
+          {result.checked.map((check, index) => (
+            <View key={check.key + ":" + index} style={{
+              flexDirection: compact ? "column" : "row", alignItems: compact ? "flex-start" : "center",
+              justifyContent: "space-between", gap: 6, borderTopColor: colors.border, borderTopWidth: 1, paddingTop: 8,
+            }}>
+              <RouteLine from={check.key} to={null} providers={providers} colors={colors} compact={compact} />
+              <HealthLabel colors={colors} health={check} />
+            </View>
+          ))}
+        </View>
+      )}
+    </View>
   );
+}
+
+function eventIcon(kind: RoutingEventKind): { name: string; tone: "muted" | "warning" | "success" | "accent" } {
+  if (kind === "preflight_exhausted") return { name: "ShieldAlert", tone: "warning" };
+  if (kind === "cooldown_recorded") return { name: "Clock", tone: "warning" };
+  if (kind === "cooldown_cleared") return { name: "CheckCircle2", tone: "success" };
+  if (kind === "midflight_skipped") return { name: "SkipForward", tone: "muted" };
+  return { name: "Shuffle", tone: "accent" };
+}
+
+function nonRedundantDetail(raw: string | undefined, redundant: string[], t: Translate): string {
+  if (!raw) return "";
+  const translated = friendlyReason(raw, t).trim();
+  if (!translated) return "";
+  const lower = translated.toLowerCase();
+  if (redundant.some(item => item.trim().toLowerCase() === lower)) return "";
+  return translated;
 }
 
 type DashboardProps = PluginScreenProps & { openSettings?: (id: string) => void };
@@ -246,11 +303,14 @@ export function RouterStatusScreen({ host, layout, theme, navigation, openSettin
   const getCatalog = useRpc(getCatalogRpc);
   const clearOne = useRpc(clearCooldownRpc);
   const clearAll = useRpc(clearAllCooldownsRpc);
+  const setManual = useRpc(setManualCooldownRpc);
   const [showManual, setShowManual] = useState(false);
+  const [tab, setTab] = useState<"tiers" | "activity" | "simulator">("tiers");
   const toast = useToast();
   const cache = useQueryClient();
   const stateKey = [...routerKey(host.id), "state"];
   const reload = () => { void cache.invalidateQueries({ queryKey: stateKey }); };
+
   const refresh = useMutation({
     mutationFn: async () => {
       const catalogKey = [...routerKey(host.id), "catalog"];
@@ -263,6 +323,7 @@ export function RouterStatusScreen({ host, layout, theme, navigation, openSettin
     },
     onError: () => toast.error(t("screen.refreshError")),
   });
+
   const clear = useMutation({
     mutationFn: async (key: string | null) => key === null
       ? (await clearAll({})).clearedCount
@@ -270,15 +331,7 @@ export function RouterStatusScreen({ host, layout, theme, navigation, openSettin
     onSuccess: count => { toast.show(t("cooldown.cleared", { count }), { variant: "success" }); reload(); },
     onError: () => toast.error(t("cooldown.clearError")),
   });
-  const data = state.data;
-  const providers = catalog.data?.providers ?? [];
-  const tiers = settings.status === "ready" ? settings.values.tiers : [];
-  const history = [...(data?.history ?? [])].sort((a, b) => Date.parse(b.at) - Date.parse(a.at)).slice(0, 20);
-  const stack = layout.compact ? "column" : "row";
-  const padding = layout.compact ? 12 : 20;
-  const muted = { color: colors.foregroundMuted, fontSize: 13 };
-  const title = { color: colors.foreground, fontWeight: "600" as const };
-  const setManual = useRpc(setManualCooldownRpc);
+
   const pause = useMutation({
     mutationFn: (request: PauseRequest) => setManual({ ...request, reason: "manual", detail: t("reason.manual") }),
     onSuccess: () => {
@@ -288,161 +341,618 @@ export function RouterStatusScreen({ host, layout, theme, navigation, openSettin
     },
     onError: () => toast.error(t("cooldown.error")),
   });
+
+  const data = state.data;
+  const providers = catalog.data?.providers ?? [];
+  const tiers = settings.status === "ready" ? settings.values.tiers : [];
+  const history = [...(data?.history ?? [])].sort((a, b) => Date.parse(b.at) - Date.parse(a.at)).slice(0, 20);
+  const padding = layout.compact ? 12 : 20;
   const busy = clear.isPending || pause.isPending || refresh.isPending;
   const continuation = params.agentId;
-  const panel = {
-    gap: 14, padding, borderWidth: 1, borderRadius: 14,
-    borderColor: colors.border, backgroundColor: colors.surface1,
-  };
+
   if (state.isPending && !continuation) return <Loading />;
+
+  // Compute real candidate metrics & orphan cooldowns in one pass.
+  let totalCandidates = 0;
+  let readyCandidates = 0;
+  const tierCanonicalKeys = new Set<string>();
+
+  const resolvedTiers = tiers.map(tier => {
+    const health = data?.tierHealth[tier.id] ?? [];
+    const entries = tier.candidates.map((candidate, index) => {
+      const key = candidateKey(candidate.provider, candidate.model);
+      const display = resolveFriendlyDisplay(providers, candidate.provider, candidate.model);
+      const status = health[index]?.key === key ? health[index] : health.find(h => h.key === key);
+      const canonical = canonicalModelKey(providers, candidate.provider, candidate.model);
+      tierCanonicalKeys.add(canonical);
+      const cooling = cooldowns.find(entry => entry.key === key) ?? cooldowns.find(entry =>
+        canonicalModelKey(providers, entry.provider, entry.model) === canonical);
+      const isReady = candidate.enabled && !cooling && (!status || status.status === "healthy");
+      if (candidate.enabled) {
+        totalCandidates += 1;
+        if (isReady) readyCandidates += 1;
+      }
+      return { candidate, index, display, status, cooling, isReady };
+    });
+    const activePickIndex = entries.findIndex(entry => entry.isReady);
+    const fallbackTarget = !tier.localOnly && tier.onAllExhausted === "fallback_tier" && tier.fallbackTierId
+      ? tiers.find(other => other.id === tier.fallbackTierId)
+      : undefined;
+    return { tier, entries, activePickIndex, fallbackTarget };
+  });
+
+  const orphanCooldowns = cooldowns.filter(
+    entry => !tierCanonicalKeys.has(canonicalModelKey(providers, entry.provider, entry.model)),
+  );
+  const cooldownCount = cooldowns.length;
+  const readyColor = readyCandidates > 0 ? colors.statusSuccess :
+    totalCandidates > 0 ? colors.statusDanger : colors.foregroundMuted;
+
+  const redundantHealthLabels = [
+    t("detail.available"),
+    t("detail.disabled"),
+    t("detail.usageAvailable"),
+    t("detail.usageUnknown"),
+    t("detail.unknown"),
+    t("detail.healthUnknown"),
+    t("health.healthy"),
+    t("health.disabled"),
+    t("health.usage_exhausted"),
+    t("health.probe_offline"),
+    t("health.provider_unavailable"),
+    t("health.ready"),
+    t("health.disabledShort"),
+    t("health.exhaustedShort"),
+    t("health.offlineShort"),
+  ];
+
+  const tabs = [
+    { id: "tiers" as const, icon: "Layers", label: t("tabs.tiers") },
+    {
+      id: "activity" as const, icon: "History",
+      label: history.length > 0 ? `${t("tabs.activity")} (${history.length})` : t("tabs.activity"),
+    },
+    { id: "simulator" as const, icon: "Play", label: t("tabs.simulator") },
+  ];
+
   return (
     <ScrollView style={{ flex: 1, backgroundColor: colors.surface0 }} keyboardShouldPersistTaps="handled"
-      contentContainerStyle={{ padding, gap: 24, maxWidth: 1000, width: "100%", alignSelf: "center" }}>
+      contentContainerStyle={{ padding, gap: 16, maxWidth: 960, width: "100%", alignSelf: "center" }}>
       {!!continuation && navigation?.openAgent && (
-        <View style={{ ...panel, borderColor: colors.accent, flexDirection: stack, justifyContent: "space-between" }}>
-          <Text style={{ ...title, alignSelf: "center", fontSize: 17 }}>{t("screen.continuation")}</Text>
+        <View style={{
+          padding: 14, borderRadius: 12, borderWidth: 1, borderColor: colors.accent,
+          backgroundColor: colors.surface1, flexDirection: layout.compact ? "column" : "row",
+          alignItems: layout.compact ? "stretch" : "center", justifyContent: "space-between", gap: 10,
+        }}>
+          <Text style={{ color: colors.foreground, fontWeight: "600", fontSize: 15 }}>{t("screen.continuation")}</Text>
           <ActionButton colors={colors} tone="primary" icon="ArrowUpRight" title={t("screen.openContinuation")}
             onPress={() => navigation.openAgent({ agentId: continuation, serverId: host.id })} />
         </View>
       )}
-      <View style={panel}>
-        <View style={{ flexDirection: "row", alignItems: "center", gap: 12, flexWrap: "wrap" }}>
-          <Text style={{ ...title, fontSize: 22 }}>{t("screen.title")}</Text>
-          <Text style={{ fontWeight: "600", color: data?.enabled ? colors.statusSuccess : colors.foregroundMuted }}>
-            ● {data ? t(data.enabled ? "screen.active" : "screen.paused") : t("screen.stateError")}
-          </Text>
+
+      {/* Clean Header (no outer box) */}
+      <View style={{ gap: 6 }}>
+        <View style={{
+          flexDirection: layout.compact ? "column" : "row",
+          justifyContent: "space-between",
+          alignItems: layout.compact ? "stretch" : "flex-start",
+          gap: 12,
+        }}>
+          <View style={{ flex: 1, gap: 4 }}>
+            <View style={{ flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: 8 }}>
+              <Text style={{ fontSize: 22, fontWeight: "700", color: colors.foreground }}>{t("settings.title")}</Text>
+              <View style={{
+                borderRadius: 999, paddingHorizontal: 9, paddingVertical: 3,
+                backgroundColor: colors.surface2, borderWidth: 1, borderColor: colors.border,
+              }}>
+                <Text style={{
+                  fontSize: 12, fontWeight: "600",
+                  color: data?.enabled ? colors.statusSuccess : colors.foregroundMuted,
+                }}>
+                  ● {data ? t(data.enabled ? "screen.active" : "screen.paused") : t("screen.stateError")}
+                </Text>
+              </View>
+            </View>
+            <Text style={{ fontSize: 13, color: colors.foregroundMuted }}>{t("screen.subtitle")}</Text>
+          </View>
+          <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
+            <ToolbarButton colors={colors} icon="RefreshCw" title={t("screen.refresh")} disabled={busy}
+              onPress={() => refresh.mutate()} />
+            {openSettings && (
+              <ToolbarButton colors={colors} icon="Sliders" title={t("screen.settings")}
+                onPress={() => openSettings("router")} />
+            )}
+            <ToolbarButton colors={colors} icon="Clock" title={t("cooldown.pauseShort")} disabled={busy}
+              onPress={() => setShowManual(true)} />
+          </View>
         </View>
-        <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 12 }}>
-          {settings.status === "ready" && <Text style={title}>{t("screen.tierCount", { count: tiers.length })}</Text>}
-          {data && <Text style={title}>{t("cooldown.count", { count: cooldowns.length })}</Text>}
-          {data && <Text style={muted}>{new Date(data.generatedAt).toLocaleTimeString(locale)}</Text>}
-        </View>
-        {state.isError && data && <Text style={muted}>{t("screen.stale")}</Text>}
-        {subscription.status !== "live" && <Text style={muted}>{t("screen.offline")}</Text>}
-        <View style={{ flexDirection: stack, flexWrap: "wrap", gap: 8 }}>
-          <ActionButton colors={colors} icon="RefreshCw" title={t("screen.refresh")} disabled={busy}
-            onPress={() => refresh.mutate()} />
-          {openSettings && <ActionButton colors={colors} icon="Sliders" title={t("screen.settings")}
-            onPress={() => openSettings("router")} />}
-          <ActionButton colors={colors} icon="Clock" title={t("cooldown.pause")} disabled={busy}
-            onPress={() => setShowManual(true)} />
-        </View>
+        {state.isError && data && (
+          <Text style={{ fontSize: 12, color: colors.foregroundMuted }}>{t("screen.stale")}</Text>
+        )}
+        {subscription.status !== "live" && (
+          <Text style={{ fontSize: 12, color: colors.foregroundMuted }}>{t("screen.offline")}</Text>
+        )}
       </View>
-      {settings.status === "ready" && !tiers.length && (
-        <View style={panel}>
-          <Text style={{ ...title, fontSize: 17 }}>{t("screen.empty")}</Text>
-          <Text style={muted}>{t("screen.emptyHint")}</Text>
-          {openSettings && <View style={{ alignSelf: layout.compact ? "stretch" : "flex-start" }}>
-            <ActionButton colors={colors} icon="Plus" title={t("screen.setup")} tone="primary" onPress={() => openSettings("router")} />
-          </View>}
-        </View>
-      )}
-      <SettingsSection title={t("cooldown.title")} trailing={cooldowns.length >= 2 ? (
-        <ActionButton colors={colors} icon="CheckCircle2" title={t("cooldown.all")} disabled={busy}
-          onPress={() => clear.mutate(null)} />
-      ) : null}>
-        <SettingsCard>
-          {!cooldowns.length && <SettingsRow label={data ? t("cooldown.none") : t("screen.stateError")} />}
-          {cooldowns.map(entry => {
+
+      {/* Slim 3-Column Summary Strip */}
+      {(() => {
+        const cellPad = layout.compact
+          ? { paddingHorizontal: 10, paddingVertical: 10 }
+          : { paddingHorizontal: 16, paddingVertical: 12 };
+        const valueSize = layout.compact ? 17 : 20;
+        const clearAllButton = cooldownCount > 0 ? (
+          <Pressable accessibilityRole="button" accessibilityLabel={t("cooldown.all")}
+            disabled={busy} onPress={() => clear.mutate(null)}
+            style={({ pressed }) => ({
+              minHeight: 28, paddingHorizontal: 9, borderRadius: 7, borderWidth: 1,
+              borderColor: colors.border, backgroundColor: colors.surface2,
+              justifyContent: "center", alignItems: "center",
+              opacity: busy ? 0.4 : pressed ? 0.7 : 1,
+            })}>
+            <Text style={{ fontSize: 12, fontWeight: "600", color: colors.foreground }}>{t("cooldown.all")}</Text>
+          </Pressable>
+        ) : null;
+        return (
+          <View style={{
+            backgroundColor: colors.surface1, borderRadius: 12, borderWidth: 1,
+            borderColor: colors.border, overflow: "hidden",
+          }}>
+            <View style={{ flexDirection: "row" }}>
+              <View style={{ flex: 1, ...cellPad, gap: 2 }}>
+                <Text numberOfLines={1} style={{ fontSize: 12, color: colors.foregroundMuted }}>{t("summary.tiers")}</Text>
+                <Text style={{ fontSize: valueSize, fontWeight: "700", color: colors.foreground }}>{tiers.length}</Text>
+              </View>
+              <View style={{ flex: 1, ...cellPad, gap: 2, borderLeftWidth: 1, borderColor: colors.border }}>
+                <Text numberOfLines={1} style={{ fontSize: 12, color: colors.foregroundMuted }}>{t("summary.ready")}</Text>
+                <Text style={{ fontSize: valueSize, fontWeight: "700", color: readyColor }}>
+                  {readyCandidates} / {totalCandidates}
+                </Text>
+              </View>
+              <View style={{ flex: 1, ...cellPad, gap: 2, borderLeftWidth: 1, borderColor: colors.border }}>
+                <Text numberOfLines={1} style={{ fontSize: 12, color: colors.foregroundMuted }}>{t("summary.coolingDown")}</Text>
+                <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+                  <Text style={{
+                    fontSize: valueSize, fontWeight: "700",
+                    color: cooldownCount > 0 ? colors.statusWarning : colors.foregroundMuted,
+                  }}>
+                    {cooldownCount}
+                  </Text>
+                  {!layout.compact && clearAllButton}
+                </View>
+              </View>
+            </View>
+            {layout.compact && clearAllButton && (
+              <View style={{
+                borderTopWidth: 1, borderTopColor: colors.border,
+                paddingHorizontal: 10, paddingVertical: 8,
+                flexDirection: "row", justifyContent: "flex-end",
+              }}>
+                {clearAllButton}
+              </View>
+            )}
+          </View>
+        );
+      })()}
+
+      {/* Orphan / Non-Tier Cooldown Banner (only when un-tiered cooldowns exist) */}
+      {orphanCooldowns.length > 0 && (
+        <View style={{
+          backgroundColor: colors.surface1, borderRadius: 12, borderWidth: 1,
+          borderColor: colors.border, overflow: "hidden",
+        }}>
+          <View style={{
+            paddingHorizontal: 14, paddingVertical: 10,
+            borderBottomWidth: 1, borderBottomColor: colors.border,
+          }}>
+            <Text style={{ fontSize: 13, fontWeight: "600", color: colors.foreground }}>{t("cooldown.otherTitle")}</Text>
+          </View>
+          {orphanCooldowns.map((entry, index) => {
+            const display = resolveFriendlyDisplay(providers, entry.provider, entry.model);
             const reasonText = t(`reason.${entry.reason}`);
-            const detailText = entry.detail ? friendlyReason(entry.detail, t) : "";
             return (
-              <View key={entry.key} style={{ padding, gap: 10, flexDirection: stack, justifyContent: "space-between" }}>
-                <View style={{ gap: 8, flexShrink: 1 }}>
-                  <View style={{ alignItems: "center", flexDirection: "row", gap: 8 }}>
-                    <ProviderIcon color={colors.foreground} provider={entry.provider} size={18} />
-                    <Text style={{ ...title, flexShrink: 1 }}>
-                      {resolveFriendlyDisplay(providers, entry.provider, entry.model).combined}
+              <View key={entry.key} style={{
+                paddingHorizontal: 14, paddingVertical: 10,
+                borderTopWidth: index ? 1 : 0, borderTopColor: colors.border,
+                flexDirection: layout.compact ? "column" : "row",
+                alignItems: layout.compact ? "stretch" : "center",
+                justifyContent: "space-between", gap: 10,
+              }}>
+                <View style={{ flexDirection: "row", alignItems: "center", gap: 8, flex: 1 }}>
+                  <ProviderIcon color={colors.foreground} provider={entry.provider} size={16} />
+                  <View style={{ flex: 1, gap: 1 }}>
+                    <Text style={{ fontSize: 13, fontWeight: "600", color: colors.foreground }}>{display.combined}</Text>
+                    <Text style={{ fontSize: 12, color: colors.foregroundMuted }}>{reasonText}</Text>
+                  </View>
+                </View>
+                <View style={{
+                  flexDirection: "row", alignItems: "center",
+                  justifyContent: layout.compact ? "space-between" : "flex-end", gap: 10,
+                }}>
+                  <View style={{
+                    backgroundColor: colors.surface2, borderRadius: 7,
+                    paddingHorizontal: 8, paddingVertical: 4,
+                  }}>
+                    <Text style={{ fontSize: 12, fontWeight: "600", color: colors.statusWarning }}>
+                      {t("cooldown.inlinePaused", { time: formatCountdown(entry.expiresAt, now, locale) })}
                     </Text>
                   </View>
-                  <View style={{ alignItems: "center", flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
-                    <Text style={{ color: colors.statusWarning, fontSize: 12, backgroundColor: colors.surface2,
-                      paddingHorizontal: 8, paddingVertical: 4, borderRadius: 8 }}>{reasonText}</Text>
-                    <Text style={muted}>{t("cooldown.remaining", { time: formatCountdown(entry.expiresAt, now, locale) })}</Text>
-                  </View>
-                  {!!detailText && detailText.trim().toLowerCase() !== reasonText.trim().toLowerCase() && (
-                    <Text style={muted}>{detailText}</Text>
-                  )}
-                </View>
-                <View style={{ justifyContent: "center" }}>
-                  <ActionButton colors={colors} icon="CheckCircle2" title={t("cooldown.clear")} disabled={busy}
-                    onPress={() => clear.mutate(entry.key)} />
+                  <Pressable accessibilityRole="button" accessibilityLabel={t("cooldown.clear")}
+                    disabled={busy} onPress={() => clear.mutate(entry.key)}
+                    style={({ pressed }) => ({
+                      minHeight: 28, paddingHorizontal: 10, borderRadius: 7, borderWidth: 1,
+                      borderColor: colors.border, backgroundColor: colors.surface2,
+                      justifyContent: "center", alignItems: "center",
+                      opacity: busy ? 0.4 : pressed ? 0.7 : 1,
+                    })}>
+                    <Text style={{ fontSize: 12, fontWeight: "600", color: colors.foreground }}>{t("cooldown.clear")}</Text>
+                  </Pressable>
                 </View>
               </View>
             );
           })}
-        </SettingsCard>
-      </SettingsSection>
-      {settings.status !== "ready" && <Text style={muted}>
-        {t(settings.status === "loading" ? "screen.loading" : "settings.failed")}
-      </Text>}
-      {tiers.length > 0 && <SettingsSection title={t("screen.health")}>
-        {tiers.map(tier => {
-          const health = data?.tierHealth[tier.id] ?? [];
+        </View>
+      )}
+
+      {/* Clean Segmented Tab Control */}
+      <View style={{
+        flexDirection: "row", backgroundColor: colors.surface1, borderRadius: 10,
+        borderWidth: 1, borderColor: colors.border, padding: 3, gap: 3,
+      }}>
+        {tabs.map(item => {
+          const active = tab === item.id;
           return (
-            <SettingsCard key={tier.id}>
-              <SettingsRow label={tier.name} hint={tier.candidates.length ?
-                t("tier.count", { count: tier.candidates.length }) : t("tier.noModels")} />
-              {tier.candidates.map((candidate, index) => {
-                const { provider, model } = candidate;
-                const key = candidateKey(provider, model);
-                const display = resolveFriendlyDisplay(providers, provider, model);
-                const status = health[index]?.key === key ? health[index] : health.find(h => h.key === key);
-                const canonical = canonicalModelKey(providers, provider, model);
-                const cooling = cooldowns.find(entry => entry.key === key) ?? cooldowns.find(entry =>
-                  canonicalModelKey(providers, entry.provider, entry.model) === canonical);
-                return (
-                  <View key={candidate.id} style={{ padding, flexDirection: stack, gap: 12,
-                    borderTopColor: colors.border, borderTopWidth: 1, justifyContent: "space-between" }}>
-                    <View style={{ flexDirection: "row", alignItems: "center", gap: 8, flexShrink: 1 }}>
-                      <Text style={muted}>#{index + 1}</Text>
-                      <ProviderIcon color={colors.foreground} provider={provider} size={18} />
-                      <View style={{ gap: 4, flexShrink: 1 }}>
-                        <Text style={title}>{candidate.label || display.modelLabel}</Text>
-                        <Text style={muted}>{display.providerLabel}</Text>
-                      </View>
-                    </View>
-                    <HealthLabel colors={colors} health={status} disabled={!candidate.enabled} />
-                    {(cooling || candidate.enabled) && (
-                      <View style={{ justifyContent: "center" }}>
-                        <ActionButton colors={colors} icon={cooling ? "CheckCircle2" : "Clock"}
-                          title={t(cooling ? "cooldown.clear" : "cooldown.quick")} disabled={busy || !data}
-                          onPress={() => cooling ? clear.mutate(cooling.key) : pause.mutate({ provider, model, durationMinutes: 15 })} />
-                      </View>
-                    )}
-                  </View>
-                );
-              })}
-            </SettingsCard>
+            <Pressable key={item.id} accessibilityRole="tab" accessibilityState={{ selected: active }}
+              onPress={() => setTab(item.id)}
+              style={({ pressed }) => ({
+                flex: 1, minHeight: 34, borderRadius: 7,
+                backgroundColor: active ? colors.surface2 : "transparent",
+                flexDirection: "row", alignItems: "center", justifyContent: "center", gap: 6,
+                paddingHorizontal: 8, opacity: pressed && !active ? 0.75 : 1,
+              })}>
+              <Icon name={item.icon} size={14} color={active ? colors.foreground : colors.foregroundMuted} />
+              <Text numberOfLines={1} style={{
+                fontSize: 13, fontWeight: active ? "600" : "500",
+                color: active ? colors.foreground : colors.foregroundMuted,
+              }}>
+                {item.label}
+              </Text>
+            </Pressable>
           );
         })}
-      </SettingsSection>}
-      {catalog.isError && <Text style={muted}>{t("screen.catalogError")}</Text>}
-      <Simulator providers={providers} colors={colors} compact={layout.compact} />
-      <SettingsSection title={t("screen.activity")}>
-        <SettingsCard>
-          {!history.length && <SettingsRow label={data ? t("screen.noActivity") : t("screen.stateError")} />}
-          {history.map((event, index) => {
-            const target = event.replacementAgentId || event.agentId;
-            return (
-              <View key={event.id} style={{ padding, gap: 8, borderTopWidth: index ? 1 : 0, borderTopColor: colors.border }}>
-                <View style={{ flexDirection: stack, gap: 6, justifyContent: "space-between" }}>
-                  <Text style={title}>{t(`event.${event.kind}`)}</Text>
-                  <Text style={muted}>{new Date(event.at).toLocaleString(locale)}</Text>
+      </View>
+
+      {tab === "tiers" && (
+        <View style={{ gap: 14 }}>
+          {settings.status !== "ready" && (
+            <Text style={{ fontSize: 13, color: colors.foregroundMuted }}>
+              {t(settings.status === "loading" ? "screen.loading" : "settings.failed")}
+            </Text>
+          )}
+          {settings.status === "ready" && !tiers.length && (
+            <View style={{
+              backgroundColor: colors.surface1, borderRadius: 14, borderWidth: 1,
+              borderColor: colors.border, padding: 24, alignItems: "center", gap: 10,
+            }}>
+              <Icon name="Sparkles" size={24} color={colors.foregroundMuted} />
+              <Text style={{ fontSize: 16, fontWeight: "600", color: colors.foreground, textAlign: "center" }}>
+                {t("screen.empty")}
+              </Text>
+              <Text style={{ fontSize: 13, color: colors.foregroundMuted, textAlign: "center" }}>
+                {t("screen.emptyHint")}
+              </Text>
+              {openSettings && (
+                <View style={{ marginTop: 4 }}>
+                  <ActionButton colors={colors} icon="Plus" title={t("screen.setup")} tone="primary"
+                    onPress={() => openSettings("router")} />
                 </View>
-                <RouteLine from={event.fromKey} to={event.toKey} providers={providers} colors={colors} compact={layout.compact} />
-                {!!event.reason && <Text style={muted}>{friendlyReason(event.reason, t)}</Text>}
-                {!!target && navigation?.openAgent && <View style={{ alignSelf: "flex-start" }}>
-                  <ActionButton colors={colors} icon="ArrowUpRight" title={t("screen.chat")}
-                    onPress={() => navigation.openAgent({ agentId: target, serverId: host.id })} />
-                </View>}
+              )}
+            </View>
+          )}
+          {resolvedTiers.map(({ tier, entries, activePickIndex, fallbackTarget }) => {
+            const activeEntry = activePickIndex >= 0 ? entries[activePickIndex] : null;
+            const activeLabel = activeEntry ? (activeEntry.candidate.label || activeEntry.display.modelLabel) : "";
+            const routeDotColor = activePickIndex === 0 ? colors.statusSuccess :
+              activePickIndex > 0 ? colors.statusWarning : colors.statusDanger;
+            const routeText = activePickIndex === 0 ? t("tier.nextRoute", { model: activeLabel }) :
+              activePickIndex > 0 ? t("tier.rerouting", { model: activeLabel }) : t("tier.noAvailable");
+
+            return (
+              <View key={tier.id} style={{
+                backgroundColor: colors.surface1, borderRadius: 14, borderWidth: 1,
+                borderColor: colors.border, overflow: "hidden",
+              }}>
+                {/* Card Header */}
+                <View style={{
+                  paddingHorizontal: 16, paddingVertical: 12,
+                  flexDirection: layout.compact ? "column" : "row",
+                  justifyContent: "space-between",
+                  alignItems: layout.compact ? "flex-start" : "center",
+                  gap: 8,
+                }}>
+                  <View style={{ flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: 8 }}>
+                    <Text style={{ fontSize: 15, fontWeight: "700", color: colors.foreground }}>{tier.name}</Text>
+                    {tier.localOnly ? (
+                      <View style={{
+                        backgroundColor: colors.surface2, borderRadius: 6,
+                        paddingHorizontal: 7, paddingVertical: 2,
+                        flexDirection: "row", alignItems: "center", gap: 4,
+                      }}>
+                        <Icon name="Lock" size={11} color={colors.foregroundMuted} />
+                        <Text style={{ fontSize: 11, color: colors.foregroundMuted }}>{t("tier.localOnly")}</Text>
+                      </View>
+                    ) : fallbackTarget ? (
+                      <View style={{
+                        backgroundColor: colors.surface2, borderRadius: 6,
+                        paddingHorizontal: 7, paddingVertical: 2,
+                        flexDirection: "row", alignItems: "center", gap: 4,
+                      }}>
+                        <Icon name="CornerDownRight" size={11} color={colors.foregroundMuted} />
+                        <Text style={{ fontSize: 11, color: colors.foregroundMuted }}>{fallbackTarget.name}</Text>
+                      </View>
+                    ) : null}
+                  </View>
+                  <View style={{
+                    borderRadius: 999, paddingHorizontal: 10, paddingVertical: 4,
+                    backgroundColor: colors.surface2, flexDirection: "row", alignItems: "center", gap: 6,
+                  }}>
+                    <View style={{ width: 6, height: 6, borderRadius: 3, backgroundColor: routeDotColor }} />
+                    <Text style={{
+                      fontSize: 12, fontWeight: "600",
+                      color: activePickIndex >= 0 ? colors.foreground : colors.statusDanger,
+                    }}>
+                      {routeText}
+                    </Text>
+                  </View>
+                </View>
+
+                {!entries.length && (
+                  <View style={{
+                    paddingHorizontal: 16, paddingVertical: 12,
+                    borderTopWidth: 1, borderTopColor: colors.border,
+                  }}>
+                    <Text style={{ fontSize: 13, color: colors.foregroundMuted }}>{t("tier.noModels")}</Text>
+                  </View>
+                )}
+
+                {/* Candidate Rows */}
+                {entries.map(({ candidate, index, display, status, cooling, isReady }) => {
+                  const isPick = index === activePickIndex;
+                  const isDimmed = !isReady;
+                  const detailText = cooling
+                    ? nonRedundantDetail(cooling.detail || cooling.reason, [
+                      t("cooldown.pause"), t("health.cooldown"),
+                    ], t)
+                    : candidate.enabled
+                      ? nonRedundantDetail(status?.detail, redundantHealthLabels, t)
+                      : "";
+
+                  const showQuickPause = !cooling && candidate.enabled && (!status || status.status === "healthy");
+                  const pct = status?.remainingPct != null
+                    ? Math.max(0, Math.min(100, Math.round(status.remainingPct)))
+                    : null;
+
+                  return (
+                    <View key={candidate.id} style={{
+                      borderTopWidth: 1, borderTopColor: colors.border,
+                      paddingHorizontal: 16, paddingVertical: 12,
+                      flexDirection: layout.compact ? "column" : "row",
+                      alignItems: layout.compact ? "stretch" : "center",
+                      justifyContent: "space-between", gap: 10,
+                    }}>
+                      {/* Left Side */}
+                      <View style={{
+                        flex: 1, flexDirection: "row", alignItems: "center",
+                        gap: 10, opacity: isDimmed ? 0.58 : 1,
+                      }}>
+                        <View style={{
+                          width: 24, height: 24, borderRadius: 12,
+                          alignItems: "center", justifyContent: "center",
+                          backgroundColor: colors.surface2,
+                          borderWidth: isPick ? 1.5 : 1,
+                          borderColor: isPick ? colors.statusSuccess : colors.border,
+                        }}>
+                          <Text style={{
+                            fontSize: 11, fontWeight: "700",
+                            color: isPick ? colors.statusSuccess : colors.foregroundMuted,
+                          }}>
+                            {index + 1}
+                          </Text>
+                        </View>
+                        <ProviderIcon color={colors.foreground} provider={candidate.provider} size={18} />
+                        <View style={{ flex: 1, gap: 2 }}>
+                          <View style={{ flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: 6 }}>
+                            <Text style={{
+                              fontSize: 14, fontWeight: isPick ? "600" : "500",
+                              color: colors.foreground,
+                            }}>
+                              {candidate.label || display.modelLabel}
+                            </Text>
+                            {isPick && (
+                              <View style={{
+                                borderRadius: 5, paddingHorizontal: 6, paddingVertical: 1,
+                                backgroundColor: colors.surface2,
+                              }}>
+                                <Text style={{ fontSize: 11, fontWeight: "600", color: colors.statusSuccess }}>
+                                  {t("tier.activePick")}
+                                </Text>
+                              </View>
+                            )}
+                          </View>
+                          <Text style={{ fontSize: 12, color: colors.foregroundMuted }}>
+                            {display.providerLabel}{detailText ? ` · ${detailText}` : ""}
+                          </Text>
+                        </View>
+                      </View>
+
+                      {/* Right Side: Crisp Status & Quota + Contextual Action */}
+                      <View style={{
+                        flexDirection: "row", alignItems: "center",
+                        justifyContent: layout.compact ? "space-between" : "flex-end", gap: 10,
+                      }}>
+                        {cooling ? (
+                          <View style={{
+                            backgroundColor: colors.surface2, borderRadius: 7,
+                            paddingHorizontal: 8, paddingVertical: 4,
+                          }}>
+                            <Text style={{ fontSize: 12, fontWeight: "600", color: colors.statusWarning }}>
+                              {t("cooldown.inlinePaused", { time: formatCountdown(cooling.expiresAt, now, locale) })}
+                            </Text>
+                          </View>
+                        ) : !candidate.enabled ? (
+                          <Text style={{ fontSize: 12, color: colors.foregroundMuted }}>{t("health.disabledShort")}</Text>
+                        ) : status?.status === "usage_exhausted" ? (
+                          <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+                            <Text style={{ fontSize: 12, fontWeight: "600", color: colors.statusDanger }}>
+                              {t("health.exhaustedShort")}
+                            </Text>
+                            <View style={{
+                              backgroundColor: colors.surface2, borderRadius: 6,
+                              paddingHorizontal: 6, paddingVertical: 2,
+                            }}>
+                              <Text style={{ fontSize: 11, fontWeight: "600", color: colors.foregroundMuted }}>0%</Text>
+                            </View>
+                          </View>
+                        ) : status?.status === "probe_offline" || status?.status === "provider_unavailable" ? (
+                          <Text style={{ fontSize: 12, fontWeight: "600", color: colors.statusDanger }}>
+                            {t("health.offlineShort")}
+                          </Text>
+                        ) : pct != null ? (
+                          <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+                            <View style={{
+                              width: 44, height: 5, borderRadius: 3,
+                              backgroundColor: colors.surface2, overflow: "hidden",
+                            }}>
+                              <View style={{
+                                width: `${pct}%`, height: 5, borderRadius: 3,
+                                backgroundColor: pct >= 20 ? colors.statusSuccess :
+                                  pct >= 5 ? colors.statusWarning : colors.statusDanger,
+                              }} />
+                            </View>
+                            <Text style={{
+                              fontSize: 12, fontWeight: "600", color: colors.foreground,
+                              minWidth: 32, textAlign: "right",
+                            }}>
+                              {pct}%
+                            </Text>
+                          </View>
+                        ) : (
+                          <Text style={{ fontSize: 12, fontWeight: "600", color: colors.statusSuccess }}>
+                            ● {t("health.ready")}
+                          </Text>
+                        )}
+
+                        {cooling ? (
+                          <Pressable accessibilityRole="button" accessibilityLabel={t("cooldown.clear")}
+                            disabled={busy || !data} onPress={() => clear.mutate(cooling.key)}
+                            style={({ pressed }) => ({
+                              minHeight: 28, paddingHorizontal: 10, borderRadius: 7, borderWidth: 1,
+                              borderColor: colors.border, backgroundColor: colors.surface2,
+                              justifyContent: "center", alignItems: "center",
+                              opacity: busy || !data ? 0.4 : pressed ? 0.7 : 1,
+                            })}>
+                            <Text style={{ fontSize: 12, fontWeight: "600", color: colors.foreground }}>
+                              {t("cooldown.clear")}
+                            </Text>
+                          </Pressable>
+                        ) : showQuickPause ? (
+                          <Pressable accessibilityRole="button" accessibilityLabel={t("cooldown.quick")}
+                            disabled={busy || !data}
+                            onPress={() => pause.mutate({
+                              provider: candidate.provider, model: candidate.model, durationMinutes: 15,
+                            })}
+                            style={({ pressed }) => ({
+                              minHeight: 28, paddingHorizontal: 9, borderRadius: 7, borderWidth: 1,
+                              borderColor: colors.border, backgroundColor: "transparent",
+                              flexDirection: "row", alignItems: "center", gap: 5,
+                              opacity: busy || !data ? 0.4 : pressed ? 0.7 : 1,
+                            })}>
+                            <Icon name="Clock" size={12} color={colors.foregroundMuted} />
+                            <Text style={{ fontSize: 12, color: colors.foregroundMuted }}>{t("cooldown.quick")}</Text>
+                          </Pressable>
+                        ) : null}
+                      </View>
+                    </View>
+                  );
+                })}
               </View>
             );
           })}
-        </SettingsCard>
-      </SettingsSection>
-      {showManual && <CooldownModal providers={providers} onClose={() => setShowManual(false)}
-        apply={request => pause.mutate(request)} busy={pause.isPending} />}
+          {catalog.isError && <Text style={{ fontSize: 12, color: colors.foregroundMuted }}>{t("screen.catalogError")}</Text>}
+        </View>
+      )}
+
+      {tab === "activity" && (
+        <View style={{
+          backgroundColor: colors.surface1, borderRadius: 14, borderWidth: 1,
+          borderColor: colors.border, overflow: "hidden",
+        }}>
+          {!history.length && (
+            <View style={{ padding: 24, alignItems: "center", gap: 8 }}>
+              <Icon name="History" size={22} color={colors.foregroundMuted} />
+              <Text style={{ fontSize: 13, color: colors.foregroundMuted, textAlign: "center" }}>
+                {data ? t("screen.noActivity") : t("screen.stateError")}
+              </Text>
+            </View>
+          )}
+          {history.map((event, index) => {
+            const target = event.replacementAgentId || event.agentId;
+            const icon = eventIcon(event.kind);
+            const iconColor = icon.tone === "warning" ? colors.statusWarning :
+              icon.tone === "success" ? colors.statusSuccess :
+                icon.tone === "accent" ? colors.accent : colors.foregroundMuted;
+            return (
+              <View key={event.id} style={{
+                paddingHorizontal: 16, paddingVertical: 12, gap: 8,
+                borderTopWidth: index ? 1 : 0, borderTopColor: colors.border,
+              }}>
+                <View style={{
+                  flexDirection: layout.compact ? "column" : "row",
+                  justifyContent: "space-between",
+                  alignItems: layout.compact ? "flex-start" : "center",
+                  gap: 4,
+                }}>
+                  <View style={{ flexDirection: "row", alignItems: "center", gap: 7 }}>
+                    <Icon name={icon.name} size={14} color={iconColor} />
+                    <Text style={{ fontSize: 14, fontWeight: "600", color: colors.foreground }}>
+                      {t(`event.${event.kind}`)}
+                    </Text>
+                  </View>
+                  <Text style={{ fontSize: 12, color: colors.foregroundMuted }}>
+                    {new Date(event.at).toLocaleString(locale, {
+                      month: "short", day: "numeric", hour: "2-digit", minute: "2-digit",
+                    })}
+                  </Text>
+                </View>
+                <RouteLine from={event.fromKey} to={event.toKey} providers={providers} colors={colors} compact={layout.compact} />
+                {!!event.reason && (
+                  <Text style={{ fontSize: 12, color: colors.foregroundMuted }}>{friendlyReason(event.reason, t)}</Text>
+                )}
+                {!!target && navigation?.openAgent && (
+                  <Pressable accessibilityRole="button" accessibilityLabel={t("screen.chat")}
+                    onPress={() => navigation.openAgent({ agentId: target, serverId: host.id })}
+                    style={({ pressed }) => ({
+                      alignSelf: "flex-start", minHeight: 28, paddingHorizontal: 10, borderRadius: 7,
+                      borderWidth: 1, borderColor: colors.border, backgroundColor: colors.surface2,
+                      flexDirection: "row", alignItems: "center", gap: 5, opacity: pressed ? 0.7 : 1,
+                    })}>
+                    <Icon name="ArrowUpRight" size={13} color={colors.foreground} />
+                    <Text style={{ fontSize: 12, fontWeight: "600", color: colors.foreground }}>{t("screen.chat")}</Text>
+                  </Pressable>
+                )}
+              </View>
+            );
+          })}
+        </View>
+      )}
+
+      {tab === "simulator" && (
+        <SimulatorPanel providers={providers} colors={colors} compact={layout.compact} />
+      )}
+
+      {showManual && (
+        <CooldownModal providers={providers} onClose={() => setShowManual(false)}
+          apply={request => pause.mutate(request)} busy={pause.isPending} />
+      )}
     </ScrollView>
   );
 }
