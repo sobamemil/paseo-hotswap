@@ -12,12 +12,14 @@ import {
 } from "../shared/rpc";
 import { routerSettings } from "../shared/settings";
 import {
-  candidateKey, resolveFriendlyDisplay, type CandidateHealth, type CatalogProvider, type RoutingEventKind,
+  candidateKey, canonicalModelKey, resolveFriendlyDisplay,
+  type CandidateHealth, type CatalogProvider, type RoutingEventKind,
 } from "../shared/types";
 import { routerKey, useCatalog, useRouterState } from "./RouterPill";
 import { RouteLine } from "./TimelineNotice";
 import { formatCountdown, friendlyReason, messages } from "./i18n";
 
+export { canonicalModelKey } from "../shared/types";
 export { useCatalog } from "./RouterPill";
 
 type Colors = PluginHostProps["theme"]["colors"];
@@ -96,15 +98,6 @@ export type ModelChoice = {
   provider: string; model: string; modeId?: string; thinkingOptionId?: string;
 };
 export const emptyChoice: ModelChoice = { provider: "", model: "" };
-
-export function canonicalModelKey(providers: CatalogProvider[], provider: string, model: string): string {
-  const id = provider.trim().toLowerCase();
-  const name = model.trim().toLowerCase();
-  const models = providers.find(entry => entry.id.trim().toLowerCase() === id)?.models;
-  const resolved = models?.find(entry => entry.id.trim().toLowerCase() === name)
-    ?? models?.find(entry => entry.aliases.some(alias => alias.trim().toLowerCase() === name));
-  return candidateKey(id, resolved?.id.trim().toLowerCase() ?? name);
-}
 
 function ChoiceField({ label, items, value, onChange, optional }: {
   label: string; items: { id: string; label: string }[]; value: string;

@@ -8,7 +8,7 @@ import { ComposerPill, ProviderIcon, SettingsAction } from "@getpaseo/plugin/cli
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { changesSubscription, getCatalogRpc, getStateRpc } from "../shared/rpc";
 import { METADATA_NS, PLUGIN_ID } from "../shared/constants";
-import { resolveFriendlyDisplay, resolveFriendlyKey } from "../shared/types";
+import { candidateKey, canonicalModelKey, resolveFriendlyDisplay, resolveFriendlyKey } from "../shared/types";
 import { messages } from "./i18n";
 
 // Isolate cache entries for different hosts sharing one client.
@@ -55,12 +55,21 @@ function useRoutingInfo(agentId: string, hostId: string) {
   const model = useAgent(agentId, agent => agent.model);
   const source = useAgent(agentId, agent => agent.metadata[METADATA_NS + "routedFrom"]);
   const { cooldowns } = useRouterState(hostId);
-  return { provider, model, source, count: cooldowns.length };
+  const providers = useCatalog(hostId).data?.providers ?? [];
+  const routed = Boolean(source);
+  const currentKey = provider && model ? candidateKey(provider, model) : "";
+  const currentCanonical = provider && model ? canonicalModelKey(providers, provider, model) : "";
+  const isCurrentModelCooling = Boolean(
+    provider && model && cooldowns.some(entry =>
+      candidateKey(entry.provider, entry.model) === currentKey ||
+      canonicalModelKey(providers, entry.provider, entry.model) === currentCanonical
+    ),
+  );
+  return { provider, model, source, providers, routed, isCurrentModelCooling, count: cooldowns.length };
 }
 
 function RouterPopover({ agentId, host, theme, layout, close, openScreen }: PluginComposerPillPopoverProps) {
-  const { provider, model, source, count } = useRoutingInfo(agentId, host.id);
-  const providers = useCatalog(host.id).data?.providers ?? [];
+  const { provider, model, source, providers, routed, isCurrentModelCooling, count } = useRoutingInfo(agentId, host.id);
   const { t } = useTranslation(messages);
   const { colors } = theme;
   const from = typeof source === "string" ? resolveFriendlyKey(providers, source) : "";
@@ -68,7 +77,7 @@ function RouterPopover({ agentId, host, theme, layout, close, openScreen }: Plug
   return (
     <View style={{ padding: layout.compact ? 12 : 16, gap: 8, maxWidth: 360 }}>
       <Text style={{ color: colors.foreground, fontWeight: "600" }}>
-        {source ? t("pill.routed") : t("pill.title")}
+        {routed ? t("pill.routed") : isCurrentModelCooling ? t("pill.modelCooling") : t("pill.title")}
       </Text>
       {!!current && (
         <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
@@ -84,12 +93,12 @@ function RouterPopover({ agentId, host, theme, layout, close, openScreen }: Plug
 }
 
 export function RouterPill({ agentId, host, openPopover }: PluginComposerPillItemProps) {
-  const { source, count } = useRoutingInfo(agentId, host.id);
+  const { source, isCurrentModelCooling } = useRoutingInfo(agentId, host.id);
   const { t } = useTranslation(messages);
-  if (!source && !count) return null;
+  if (!source && !isCurrentModelCooling) return null;
   return (
     <ComposerPill icon={source ? "Shuffle" : "Clock"}
-      label={source ? t("pill.routed") : t("pill.cooldowns", { count })}
+      label={source ? t("pill.routed") : t("pill.modelCooling")}
       title={t("pill.title")} onPress={() => openPopover(RouterPopover)} />
   );
 }

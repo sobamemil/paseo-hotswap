@@ -70,8 +70,9 @@ export const messages = defineTranslations({
       },
       pill: {
         title: "HotSwap status",
-        routed: "Model switched",
-        cooldowns: "Paused: {{count}}",
+        routed: "HotSwap · Switched",
+        modelCooling: "HotSwap · Cooling",
+        cooldowns: "Cooling: {{count}}",
         model: "Model health",
       },
       timeline: {
@@ -314,8 +315,9 @@ export const messages = defineTranslations({
       },
       pill: {
         title: "HotSwap 상태",
-        routed: "모델 전환됨",
-        cooldowns: "일시 중지 {{count}}개",
+        routed: "HotSwap · 전환됨",
+        modelCooling: "HotSwap · 모델 쿨다운",
+        cooldowns: "모델 쿨다운 {{count}}개",
         model: "모델 상태",
       },
       timeline: {
