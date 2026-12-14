@@ -13,7 +13,7 @@ import {
 import { routerSettings } from "../shared/settings";
 import {
   candidateKey, canonicalModelKey, resolveFriendlyDisplay,
-  type CandidateHealth, type CatalogProvider, type RoutingEventKind,
+  type CandidateHealth, type CatalogProvider, type RoutingEventKind, type UsageWindowSnapshot,
 } from "../shared/types";
 import { routerKey, useCatalog, useRouterState } from "./RouterPill";
 import { RouteLine } from "./TimelineNotice";
@@ -63,6 +63,34 @@ export function ToolbarButton({ colors, icon, title, onPress, disabled }: {
   );
 }
 
+export function formatWindowLabel(
+  win: Pick<UsageWindowSnapshot, "kind" | "shortLabel">,
+  t: Translate,
+): string {
+  if (win.kind === "other") return win.shortLabel;
+  return t(`health.window.${win.kind}`);
+}
+
+export function formatResetShort(resetsAt: string | null): string {
+  if (!resetsAt) return "";
+  const date = new Date(resetsAt);
+  if (Number.isNaN(date.getTime())) return "";
+  return `${date.getMonth() + 1}/${date.getDate()}`;
+}
+
+export function formatWindowText(
+  win: UsageWindowSnapshot,
+  t: Translate,
+): string {
+  const label = formatWindowLabel(win, t);
+  const pct = Math.max(0, Math.min(100, Math.round(win.remainingPct)));
+  if (win.exhausted && win.resetsAt) {
+    const date = formatResetShort(win.resetsAt);
+    if (date) return t("health.windowReset", { label, pct, date });
+  }
+  return `${label} ${pct}%`;
+}
+
 export function HealthLabel({ colors, health, disabled, compact = false }: {
   colors: Colors; health?: CandidateHealth; disabled?: boolean; compact?: boolean;
 }) {
@@ -78,7 +106,19 @@ export function HealthLabel({ colors, health, disabled, compact = false }: {
         <Text style={{ color, fontSize: 12, fontWeight: "600" }}>
           ● {statusLabel}
         </Text>
-        {!disabled && health?.remainingPct != null && (
+        {!disabled && health?.usageWindows?.length ? (
+          <View style={{ flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: 4 }}>
+            {health.usageWindows.map(win => (
+              <Text key={win.id} style={{
+                backgroundColor: colors.surface2,
+                color: win.exhausted || win.remainingPct <= 0 ? colors.statusDanger : colors.foreground,
+                paddingVertical: 2, paddingHorizontal: 7, borderRadius: 6, fontSize: 12, fontWeight: "600",
+              }}>
+                {formatWindowText(win, t)}
+              </Text>
+            ))}
+          </View>
+        ) : !disabled && health?.remainingPct != null && (
           <Text style={{
             backgroundColor: colors.surface2, color: colors.foreground, paddingVertical: 2,
             paddingHorizontal: 7, borderRadius: 6, fontSize: 12, fontWeight: "600",
@@ -875,6 +915,33 @@ export function RouterStatusScreen({ host, layout, theme, navigation, openSettin
                           </View>
                         ) : !candidate.enabled ? (
                           <Text style={{ fontSize: 12, color: colors.foregroundMuted }}>{t("health.disabledShort")}</Text>
+                        ) : status?.status === "probe_offline" || status?.status === "provider_unavailable" ? (
+                          <Text style={{ fontSize: 12, fontWeight: "600", color: colors.statusDanger }}>
+                            {t("health.offlineShort")}
+                          </Text>
+                        ) : status?.usageWindows?.length ? (
+                          <View style={{
+                            flexDirection: "row", alignItems: "center", flexWrap: "wrap",
+                            justifyContent: layout.compact ? "flex-start" : "flex-end", gap: 6,
+                          }}>
+                            {status.usageWindows.map((win, winIdx) => {
+                              const isExhausted = win.exhausted || win.remainingPct <= 0;
+                              return (
+                                <View key={win.id} style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+                                  {winIdx > 0 && (
+                                    <Text style={{ fontSize: 12, color: colors.foregroundMuted }}>·</Text>
+                                  )}
+                                  <Text style={{
+                                    fontSize: 12,
+                                    fontWeight: "600",
+                                    color: isExhausted ? colors.statusDanger : colors.foreground,
+                                  }}>
+                                    {formatWindowText(win, t)}
+                                  </Text>
+                                </View>
+                              );
+                            })}
+                          </View>
                         ) : status?.status === "usage_exhausted" ? (
                           <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
                             <Text style={{ fontSize: 12, fontWeight: "600", color: colors.statusDanger }}>
@@ -887,10 +954,6 @@ export function RouterStatusScreen({ host, layout, theme, navigation, openSettin
                               <Text style={{ fontSize: 12, fontWeight: "600", color: colors.foregroundMuted }}>0%</Text>
                             </View>
                           </View>
-                        ) : status?.status === "probe_offline" || status?.status === "provider_unavailable" ? (
-                          <Text style={{ fontSize: 12, fontWeight: "600", color: colors.statusDanger }}>
-                            {t("health.offlineShort")}
-                          </Text>
                         ) : pct != null ? (
                           <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
                             <View style={{

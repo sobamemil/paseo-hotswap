@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useState, type ReactNode } from "react";
 import { Pressable, Text, View } from "react-native";
 import { useRpc, useSettings, useTranslation, type PluginSurfaceProps, type PluginOpenScreenInput } from "@getpaseo/plugin/client";
 import {
@@ -19,6 +19,76 @@ import {
 } from "./StatusScreen";
 
 type Translate = ReturnType<typeof useTranslation<typeof messages.resources.en>>["t"];
+type Colors = PluginSurfaceProps["theme"]["colors"];
+
+export function InfoTipButton({
+  colors, label, open, onPress,
+}: {
+  colors: Colors; label: string; open: boolean; onPress(): void;
+}) {
+  return (
+    <Pressable
+      accessibilityRole="button"
+      accessibilityLabel={label}
+      accessibilityState={{ expanded: open }}
+      hitSlop={8}
+      onPress={onPress}
+      style={({ pressed }) => ({
+        width: 24,
+        height: 24,
+        borderRadius: 12,
+        alignItems: "center",
+        justifyContent: "center",
+        backgroundColor: open ? colors.surface2 : "transparent",
+        opacity: pressed ? 0.65 : 1,
+      })}
+    >
+      <Text style={{
+        fontSize: 13,
+        fontWeight: "600",
+        color: open ? colors.foreground : colors.foregroundMuted,
+      }}>
+        ⓘ
+      </Text>
+    </Pressable>
+  );
+}
+
+function OptionWithHelp({
+  colors, label, help, children,
+}: {
+  colors: Colors; label: string; help: string; children: ReactNode;
+}) {
+  const { t } = useTranslation(messages);
+  const [open, setOpen] = useState(false);
+  return (
+    <View>
+      <View style={{ minWidth: 0 }}>{children}</View>
+      <View style={{ paddingHorizontal: 14, paddingBottom: open ? 6 : 8, flexDirection: "row", alignItems: "center" }}>
+        <InfoTipButton
+          colors={colors}
+          label={t("common.aboutOption", { label })}
+          open={open}
+          onPress={() => setOpen(v => !v)}
+        />
+      </View>
+      {open && (
+        <View style={{
+          marginHorizontal: 14,
+          marginBottom: 10,
+          paddingHorizontal: 12,
+          paddingVertical: 8,
+          borderRadius: 8,
+          backgroundColor: colors.surface2,
+        }}>
+          <Text style={{ fontSize: 12, lineHeight: 17, color: colors.foregroundMuted }}>
+            {help}
+          </Text>
+        </View>
+      )}
+    </View>
+  );
+}
 const switchingSwitches = [
   ["preflightEnabled", "preflightHint"],
   ["midflightFailoverEnabled", "midflightHint"],
@@ -64,8 +134,8 @@ function NewTier({ close, add }: { close(): void; add(tier: ModelTier): void }) 
   );
 }
 
-function CandidateEditor({ tier, providers, current, close, apply }: {
-  tier: ModelTier; providers: CatalogProvider[]; current?: RouteCandidate;
+function CandidateEditor({ colors, tier, providers, current, close, apply }: {
+  colors: Colors; tier: ModelTier; providers: CatalogProvider[]; current?: RouteCandidate;
   close(): void; apply(candidate: RouteCandidate): void;
 }) {
   const { t } = useTranslation(messages);
@@ -86,9 +156,11 @@ function CandidateEditor({ tier, providers, current, close, apply }: {
           <ModelFields providers={providers} choice={choice} onChange={setChoice} advanced />
           <SettingsInput label={t("model.name")} initialValue={label} placeholder={display.modelLabel || t("model.optional")}
             onChangeText={setLabel} />
-          <SettingsInput label={t("model.healthUrl")} initialValue={url} hint={t("model.optional")}
-            placeholder="http://127.0.0.1:11434/api/tags" onChangeText={setUrl}
-            error={invalidUrl ? t("model.badUrl") : null} />
+          <OptionWithHelp colors={colors} label={t("model.healthUrl")} help={t("model.healthUrlHint")}>
+            <SettingsInput label={t("model.healthUrl")} initialValue={url}
+              placeholder="http://127.0.0.1:11434/api/tags" onChangeText={setUrl}
+              error={invalidUrl ? t("model.badUrl") : null} />
+          </OptionWithHelp>
           <SettingsAction label={t(current ? "model.editHint" : "model.addHint")}
             actionLabel={t(current ? "model.apply" : "common.add")}
             error={duplicate ? t("model.duplicate") : null}
@@ -318,8 +390,10 @@ export function RouterSettingsScreen({ host, layout, theme, openScreen }: Settin
     key: typeof switchingSwitches[number][0] | typeof reliabilitySwitches[number][0],
     hintKey: typeof switchingSwitches[number][1] | typeof reliabilitySwitches[number][1],
   ) => (
-    <SettingsSwitch key={key} label={t(`settings.${key}`)} hint={t(`settings.${hintKey}`)}
-      value={values[key]} disabled={busy} onValueChange={value => update({ [key]: value })} />
+    <OptionWithHelp key={key} colors={colors} label={t(`settings.${key}`)} help={t(`settings.${hintKey}`)}>
+      <SettingsSwitch label={t(`settings.${key}`)}
+        value={values[key]} disabled={busy} onValueChange={value => update({ [key]: value })} />
+    </OptionWithHelp>
   );
   return (
     <ScrollView style={{ flex: 1, backgroundColor: colors.surface0 }} keyboardShouldPersistTaps="handled"
@@ -328,9 +402,11 @@ export function RouterSettingsScreen({ host, layout, theme, openScreen }: Settin
 
       {/* Master Switch Card */}
       <SettingsCard>
-        <SettingsSwitch label={t("settings.enabled")} hint={t("settings.intro")}
-          value={values.enabled} disabled={busy}
-          onValueChange={enabled => update({ enabled })} />
+        <OptionWithHelp colors={colors} label={t("settings.enabled")} help={t("settings.intro")}>
+          <SettingsSwitch label={t("settings.enabled")}
+            value={values.enabled} disabled={busy}
+            onValueChange={enabled => update({ enabled })} />
+        </OptionWithHelp>
         <View style={{
           paddingHorizontal: 14, paddingVertical: 10,
           borderTopWidth: 1, borderTopColor: colors.border,
@@ -638,17 +714,21 @@ export function RouterSettingsScreen({ host, layout, theme, openScreen }: Settin
                           onChangeText={name => changeTier(tier.id, { name })} />
                         <SettingsInput label={t("tier.description")} initialValue={tier.description} disabled={busy}
                           onChangeText={description => changeTier(tier.id, { description })} />
-                        <SettingsSwitch label={t("tier.localOnly")} value={tier.localOnly} disabled={busy}
-                          hint={t("tier.localHint")} onValueChange={localOnly => changeTier(tier.id, { localOnly })} />
-                        <SettingsSelect label={t("tier.policy")} value={tier.onAllExhausted}
-                          options={[
-                            { value: "keep_original", label: t("tier.keep") },
-                            { value: "fallback_tier", label: t("tier.fallback") },
-                          ].filter(option => others.length > 0 || option.value === "keep_original" || option.value === tier.onAllExhausted)}
-                          disabled={busy || tier.localOnly}
-                          onValueChange={value => changeTier(tier.id, value === "fallback_tier"
-                            ? { onAllExhausted: value, fallbackTierId: others[0]?.id ?? null }
-                            : { onAllExhausted: "keep_original", fallbackTierId: null })} />
+                        <OptionWithHelp colors={colors} label={t("tier.localOnly")} help={t("tier.localHint")}>
+                          <SettingsSwitch label={t("tier.localOnly")} value={tier.localOnly} disabled={busy}
+                            onValueChange={localOnly => changeTier(tier.id, { localOnly })} />
+                        </OptionWithHelp>
+                        <OptionWithHelp colors={colors} label={t("tier.policy")} help={t("tier.policyHint")}>
+                          <SettingsSelect label={t("tier.policy")} value={tier.onAllExhausted}
+                            options={[
+                              { value: "keep_original", label: t("tier.keep") },
+                              { value: "fallback_tier", label: t("tier.fallback") },
+                            ].filter(option => others.length > 0 || option.value === "keep_original" || option.value === tier.onAllExhausted)}
+                            disabled={busy || tier.localOnly}
+                            onValueChange={value => changeTier(tier.id, value === "fallback_tier"
+                              ? { onAllExhausted: value, fallbackTierId: others[0]?.id ?? null }
+                              : { onAllExhausted: "keep_original", fallbackTierId: null })} />
+                        </OptionWithHelp>
                         {tier.onAllExhausted === "fallback_tier" && (
                           <SettingsSelect label={t("tier.target")} value={tier.fallbackTierId ?? ""}
                             options={others.map(other => ({ label: other.name, value: other.id }))}
@@ -685,11 +765,13 @@ export function RouterSettingsScreen({ host, layout, theme, openScreen }: Settin
         <SettingsSection title={t("settings.core")}>
           <SettingsCard>
             {switchingSwitches.map(([key, hintKey]) => toggle(key, hintKey))}
-            <SettingsSelect label={t("settings.maxFailoverHops")} hint={t("settings.maxFailoverHopsHint")}
-              value={String(values.maxFailoverHops)} disabled={busy}
-              options={Array.from(new Set<number>([1, 2, 3, 5, values.maxFailoverHops])).sort((a, b) => a - b)
-                .map(value => ({ label: String(value), value: String(value) }))}
-              onValueChange={value => update({ maxFailoverHops: Number(value) })} />
+            <OptionWithHelp colors={colors} label={t("settings.maxFailoverHops")} help={t("settings.maxFailoverHopsHint")}>
+              <SettingsSelect label={t("settings.maxFailoverHops")}
+                value={String(values.maxFailoverHops)} disabled={busy}
+                options={Array.from(new Set<number>([1, 2, 3, 5, values.maxFailoverHops])).sort((a, b) => a - b)
+                  .map(value => ({ label: String(value), value: String(value) }))}
+                onValueChange={value => update({ maxFailoverHops: Number(value) })} />
+            </OptionWithHelp>
           </SettingsCard>
         </SettingsSection>
 
@@ -722,15 +804,17 @@ export function RouterSettingsScreen({ host, layout, theme, openScreen }: Settin
               <SettingsCard>{reliabilitySwitches.map(([key, hintKey]) => toggle(key, hintKey))}</SettingsCard>
               <SettingsCard>
                 {thresholds.map(([key, choices]) => (
-                  <SettingsSelect key={key} label={t(`settings.${key}`)} hint={t(`settings.${key}Hint`)}
-                    value={String(values[key])} disabled={busy}
-                    options={Array.from(new Set<number>([...choices, values[key]])).sort((a, b) => a - b)
-                      .map(value => ({
-                        label: key === "minRemainingPct" ? value + "%" :
-                          t(key === "defaultMonthlyCooldownHours" ? "common.hours" : "common.minutes", { value }),
-                        value: String(value),
-                      }))}
-                    onValueChange={value => update({ [key]: Number(value) })} />
+                  <OptionWithHelp key={key} colors={colors} label={t(`settings.${key}`)} help={t(`settings.${key}Hint`)}>
+                    <SettingsSelect label={t(`settings.${key}`)}
+                      value={String(values[key])} disabled={busy}
+                      options={Array.from(new Set<number>([...choices, values[key]])).sort((a, b) => a - b)
+                        .map(value => ({
+                          label: key === "minRemainingPct" ? value + "%" :
+                            t(key === "defaultMonthlyCooldownHours" ? "common.hours" : "common.minutes", { value }),
+                          value: String(value),
+                        }))}
+                      onValueChange={value => update({ [key]: Number(value) })} />
+                  </OptionWithHelp>
                 ))}
               </SettingsCard>
             </View>
@@ -773,7 +857,7 @@ export function RouterSettingsScreen({ host, layout, theme, openScreen }: Settin
       )}
       {dialog?.kind === "tier" && <NewTier close={close} add={tier => update({ tiers: [...values.tiers, tier] })} />}
       {activeTier && dialog?.kind === "candidate" && (
-        <CandidateEditor close={close} tier={activeTier} providers={providers} current={current}
+        <CandidateEditor colors={colors} close={close} tier={activeTier} providers={providers} current={current}
           apply={candidate => changeTier(activeTier.id, {
             candidates: current ? activeTier.candidates.map(c => c.id === current.id ? candidate : c) :
               [...activeTier.candidates, candidate],

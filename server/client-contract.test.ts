@@ -51,3 +51,17 @@ test("local-only locks both fallback selectors even when an old fallback remains
   inspect(ast);
   assert.deepEqual(selectors.sort(), ["fallbackTierId", "onAllExhausted"]);
 });
+
+test("i18n en and ko include per-window labels and tooltip hints", async () => {
+  const { messages } = await import("../client/i18n.js");
+  for (const lang of ["en", "ko"] as const) {
+    const t = messages.resources[lang] as typeof messages.resources.en;
+    assert.ok(t.health.window["5h"]);
+    assert.ok(t.health.window.daily);
+    assert.ok(t.health.window.weekly);
+    assert.ok(t.health.window.monthly);
+    assert.ok(t.health.windowReset);
+    assert.ok(t.tier.policyHint);
+    assert.ok(t.model.healthUrlHint);
+  }
+});

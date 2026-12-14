@@ -307,3 +307,74 @@ test("a provider with only higher permissions cannot be selected by implicit def
     assert.equal(result.target, null);
   }
 });
+
+test("usageReader collects, classifies, and sorts multiple usage windows and evaluateRoute exposes usageWindows", async () => {
+  const reader = createUsageReader();
+  const paseo = {
+    providers: {
+      listUsage: async () => ({
+        providers: [{
+          providerId: "one",
+          status: "available",
+          windows: [
+            { id: "wk", label: "Weekly", shortLabel: "wk", remainingPct: 0, resetsAt: "2026-12-16T00:00:00.000Z" },
+            { id: "custom", label: "Burst", shortLabel: "burst", remainingPct: 80, resetsAt: null },
+            { id: "5h", label: "5-hour", shortLabel: "5h", remainingPct: 48, resetsAt: null },
+          ],
+        }],
+      }),
+    },
+  } as unknown as PaseoApi;
+
+  const assessment = await reader.assess(paseo, "one", "m1", 5);
+  assert.equal(assessment.exhausted, true);
+  assert.equal(assessment.remainingPct, 0);
+  assert.deepEqual(
+    assessment.usageWindows?.map(w => ({ kind: w.kind, remainingPct: w.remainingPct, exhausted: w.exhausted })),
+    [
+      { kind: "5h", remainingPct: 48, exhausted: false },
+      { kind: "weekly", remainingPct: 0, exhausted: true },
+      { kind: "other", remainingPct: 80, exhausted: false },
+    ],
+  );
+
+  const baseCtx = context(["one"]);
+  const decision = await evaluateRoute({
+    ...baseCtx,
+    paseo,
+    usageReader: reader,
+    settings: { ...baseCtx.settings, usePaseoUsageApi: true },
+  });
+  assert.equal(decision.checked[0]?.status, "usage_exhausted");
+  assert.equal(decision.checked[0]?.usageWindows?.length, 3);
+  assert.equal(decision.checked[0]?.usageWindows?.[0]?.kind, "5h");
+  assert.equal(decision.checked[0]?.usageWindows?.[1]?.kind, "weekly");
+});
+
+test("usageReader does not misclassify 15h as 5h and deduplicates duplicate windows keeping lowest remainingPct", async () => {
+  const reader = createUsageReader();
+  const paseo = {
+    providers: {
+      listUsage: async () => ({
+        providers: [{
+          providerId: "one",
+          status: "available",
+          windows: [
+            { id: "15h", label: "15-hour", shortLabel: "15h", remainingPct: 90, resetsAt: null },
+            { id: "wk-1", label: "Weekly", shortLabel: "wk", remainingPct: 92, resetsAt: "2026-12-20T00:00:00.000Z" },
+            { id: "wk-2", label: "Weekly", shortLabel: "wk", remainingPct: 40, resetsAt: "2026-12-18T00:00:00.000Z" },
+          ],
+        }],
+      }),
+    },
+  } as unknown as PaseoApi;
+
+  const assessment = await reader.assess(paseo, "one", "m1", 5);
+  assert.deepEqual(
+    assessment.usageWindows?.map(w => ({ id: w.id, kind: w.kind, remainingPct: w.remainingPct })),
+    [
+      { id: "wk-2", kind: "weekly", remainingPct: 40 },
+      { id: "15h", kind: "other", remainingPct: 90 },
+    ],
+  );
+});

@@ -136,9 +136,11 @@ async function assess(ctx: RouteContext, candidate: RouteCandidate): Promise<Can
     }).catch(() => null),
   ]);
   const remainingPct = usage?.remainingPct ?? null;
+  const usageWindows = usage?.usageWindows;
   if (usage?.exhausted) return { ...base, status: "usage_exhausted", detail: usage.detail, remainingPct,
-    cooldownExpiresAt: usage.resetsAt };
-  return { ...base, status: probe?.status ?? "healthy", detail: probe?.detail ?? "Health unknown", remainingPct };
+    ...(usageWindows ? { usageWindows } : {}), cooldownExpiresAt: usage.resetsAt };
+  return { ...base, status: probe?.status ?? "healthy", detail: probe?.detail ?? "Health unknown", remainingPct,
+    ...(usageWindows ? { usageWindows } : {}) };
 }
 
 export async function evaluateRoute(input: RouteContext & {

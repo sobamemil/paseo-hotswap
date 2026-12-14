@@ -99,6 +99,20 @@ export const CandidateHealthStatusSchema = z.enum([
 
 export type CandidateHealthStatus = z.infer<typeof CandidateHealthStatusSchema>;
 
+export const UsageWindowKindSchema = z.enum(["5h", "daily", "weekly", "monthly", "other"]);
+export type UsageWindowKind = z.infer<typeof UsageWindowKindSchema>;
+
+export const UsageWindowSnapshotSchema = z.object({
+  id: z.string(),
+  kind: UsageWindowKindSchema,
+  shortLabel: z.string(),
+  remainingPct: z.number(),
+  resetsAt: z.string().nullable().default(null),
+  exhausted: z.boolean(),
+});
+
+export type UsageWindowSnapshot = z.infer<typeof UsageWindowSnapshotSchema>;
+
 export const CandidateHealthSchema = z.object({
   key: z.string(),
   provider: z.string(),
@@ -106,6 +120,7 @@ export const CandidateHealthSchema = z.object({
   status: CandidateHealthStatusSchema,
   detail: z.string(),
   remainingPct: z.number().nullable().default(null),
+  usageWindows: z.array(UsageWindowSnapshotSchema).optional(),
   cooldownExpiresAt: z.string().nullable().default(null),
 });
 
