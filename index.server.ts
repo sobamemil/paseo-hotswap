@@ -1,0 +1,123 @@
+import type { PluginServerContext } from "@getpaseo/plugin/server";
+import {
+  changesSubscription, clearAllCooldownsRpc, clearCooldownRpc, getCatalogRpc, getStateRpc,
+  setManualCooldownRpc, suggestTiersRpc, testRouteRpc,
+} from "./shared/rpc";
+import { routerSettings } from "./shared/settings";
+import { candidateKey } from "./shared/types";
+import { buildCatalog } from "./server/catalog";
+import { createCooldownStore } from "./server/cooldown-store";
+import { pruneHandoffs, redactSecrets } from "./server/handoff";
+import { createHealthProber } from "./server/health-probe";
+import { registerHooks } from "./server/hooks";
+import { evaluateAllTiersHealth, evaluateRoute } from "./server/router-engine";
+import { suggestStarterTiers } from "./server/tier-suggester";
+import { createUsageReader } from "./server/usage-reader";
+
+export default function contribute(server: PluginServerContext) {
+  const preferences = server.registerSettings(routerSettings);
+  const store = createCooldownStore();
+  const usageReader = createUsageReader();
+  const healthProber = createHealthProber();
+  const services = { store, usageReader, healthProber };
+  const loaded = store.load();
+  // Keep plugin startup synchronous. Hooks fail open if state could not be loaded.
+  void loaded.catch(() => undefined);
+  async function getSettings() {
+    const [, state] = await Promise.all([loaded, preferences.read()]);
+    if (state.status !== "ready") throw new Error("Invalid HotSwap settings");
+    return state.values;
+  }
+  const unregister = registerHooks(server, { ...services, getSettings, notifications: server.notifications });
+  const listeners = new Set<() => void>();
+  const unsubscribe = preferences.subscribe(() => {
+    healthProber.invalidate();
+    usageReader.invalidate();
+  });
+
+  server.handle(getCatalogRpc, async ({ refresh }, { paseo }) => ({
+    providers: await buildCatalog(paseo, healthProber, { forceRefresh: refresh }),
+    fetchedAt: new Date().toISOString(),
+  }));
+  server.handle(suggestTiersRpc, async ({ refresh }, { paseo }) => {
+    const providers = await buildCatalog(paseo, healthProber, { forceRefresh: refresh });
+    return suggestStarterTiers(providers);
+  });
+  server.handle(getStateRpc, async ({ refreshHealth }, { paseo }) => {
+    const settings = await getSettings();
+    const catalog = await buildCatalog(paseo, healthProber, { forceRefresh: refreshHealth });
+    const tierHealth = await evaluateAllTiersHealth({
+      ...services, paseo, settings, catalog, forceRefresh: refreshHealth,
+    });
+    return {
+      tierHealth, enabled: settings.enabled, revision: store.getRevision(),
+      cooldowns: store.listActive(), history: store.listHistory(), generatedAt: new Date().toISOString(),
+    };
+  });
+  server.handle(clearCooldownRpc, async ({ key }) => {
+    await loaded;
+    const cleared = await store.clearCooldown(key);
+    if (cleared) await store.recordEvent({
+      kind: "cooldown_cleared", fromKey: key, toKey: null, agentId: null, replacementAgentId: null,
+      tierId: null, reason: "Manual reset",
+    });
+    return { cleared };
+  });
+  server.handle(clearAllCooldownsRpc, async () => {
+    await loaded;
+    const clearedCount = await store.clearAllCooldowns();
+    if (clearedCount) await store.recordEvent({
+      kind: "cooldown_cleared", fromKey: null, toKey: null, agentId: null, replacementAgentId: null,
+      tierId: null, reason: "Cleared all cooldowns",
+    });
+    return { clearedCount };
+  });
+  server.handle(setManualCooldownRpc, async ({ provider, model, reason, detail, durationMinutes }) => {
+    await loaded;
+    const { key, expiresAt } = await store.setCooldown({
+      provider, model, reason, detail: redactSecrets(detail), expiresAt: new Date(Date.now() + durationMinutes * 60_000),
+    });
+    await store.recordEvent({
+      kind: "cooldown_recorded", fromKey: key, toKey: null, agentId: null, replacementAgentId: null,
+      tierId: null, reason,
+    });
+    return { key, expiresAt };
+  });
+  server.handle(testRouteRpc, async (request, { paseo }) => {
+    const settings = await getSettings();
+    const catalog = await buildCatalog(paseo, healthProber);
+    const decision = await evaluateRoute({ ...services, settings, paseo, catalog, request });
+    const selected = decision.target ?? request;
+    return {
+      action: decision.action, tierId: decision.tier?.id ?? null, tierName: decision.tier?.name ?? null,
+      requestedKey: candidateKey(request.provider, request.model),
+      selectedProvider: selected.provider, selectedModel: selected.model,
+      selectedModeId: selected.modeId ?? null, selectedThinkingOptionId: selected.thinkingOptionId ?? null,
+      reason: redactSecrets(decision.reason), checked: decision.checked,
+    };
+  });
+  server.handle(changesSubscription, (_input, { push, signal }) => {
+    if (signal.aborted) return;
+    const off = store.onChange(revision => { void push({ revision }).catch(() => undefined); });
+    const disconnect = () => {
+      off();
+      listeners.delete(disconnect);
+      signal.removeEventListener("abort", disconnect);
+    };
+    listeners.add(disconnect);
+    signal.addEventListener("abort", disconnect, { once: true });
+  });
+  let minutes = 0;
+  const timer = setInterval(() => {
+    void loaded.then(() => store.pruneExpired()).catch(() => undefined);
+    if (++minutes % 60 === 0) void pruneHandoffs().catch(() => undefined);
+  }, 60_000);
+  timer.unref();
+  void pruneHandoffs().catch(() => undefined);
+  return async () => {
+    clearInterval(timer);
+    unregister();
+    for (const disconnect of listeners) disconnect();
+    await unsubscribe();
+  };
+}

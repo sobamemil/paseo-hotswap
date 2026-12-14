@@ -1,0 +1,309 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import type { PaseoApi } from "@getpaseo/client";
+import { RouterSettingsSchema } from "../shared/settings";
+import { CatalogProviderSchema, ModelTierSchema, type CatalogProvider, type ModelTier } from "../shared/types";
+import { createHealthProber } from "./health-probe";
+import { createUsageReader } from "./usage-reader";
+import { evaluateAllTiersHealth, evaluateRoute, findTierForRequest, resolveTargetMode, resolveTargetThinking } from "./router-engine";
+
+const source = { provider: "one", model: "asked", modeId: "plan", thinkingOptionId: "extra_high" };
+const alternative = { provider: "two", model: "backup", modeId: "build" };
+const catalog: CatalogProvider[] = [
+  CatalogProviderSchema.parse({ id: "one", label: "One", status: "available",
+    modes: [{ id: "audit", label: "Audit", permissionTier: "safe" }],
+    models: [{ id: "asked", label: "Asked", aliases: ["alias"] }] }),
+  CatalogProviderSchema.parse({ id: "two", label: "Two", status: "available",
+    modes: [{ id: "build", label: "Write", isUnattended: true }, { id: "reviewer", label: "Read" }],
+    models: [{ id: "backup", label: "Backup", thinkingOptions: [{ id: "high", label: "High" }] }] }),
+];
+const first = ModelTierSchema.parse({ id: "first", name: "First",
+  candidates: [{ id: "a", ...alternative }, { id: "b", ...source }] });
+const second = ModelTierSchema.parse({ id: "second", name: "Second",
+  candidates: [{ id: "c", provider: "three", model: "third" }] });
+
+function context(unhealthy: string[] = [], tiers: ModelTier[] = [first]) {
+  return {
+    request: source, catalog, settings: RouterSettingsSchema.parse({ tiers }),
+    store: { isCoolingDown: () => null },
+    usageReader: { assess: async (_paseo: PaseoApi, provider: string) => ({
+      exhausted: unhealthy.includes(provider), remainingPct: unhealthy.includes(provider) ? 0 : 100,
+      resetsAt: null, detail: "usage",
+    }) },
+    healthProber: { check: async () => ({ healthy: true, status: "healthy" as const, detail: "OK" }) },
+    paseo: {} as PaseoApi,
+  };
+}
+
+test("preserves an explicit healthy request before higher priority options, including aliases", async () => {
+  assert.equal(findTierForRequest([first], " ONE ", "Alias", catalog), first);
+  const request = { ...source, model: "alias" };
+  const result = await evaluateRoute({ ...context(), request });
+  assert.equal(result.action, "keep");
+  assert.deepEqual(result.target, request);
+  assert.deepEqual(result.checked.map(c => c.model), ["asked"]);
+});
+
+test("reroutes exhausted request to first healthy same-tier candidate with safe mode and thinking", async () => {
+  const result = await evaluateRoute(context(["one"]));
+  assert.equal(result.action, "reroute");
+  assert.equal(result.tier?.id, first.id);
+  assert.deepEqual(result.target, { ...alternative, modeId: "reviewer", thinkingOptionId: "high" });
+  assert.deepEqual(result.checked.map(c => c.status), ["usage_exhausted", "healthy"]);
+});
+
+test("never revisits alias or disabled candidates; simulator reports disabled status", async () => {
+  const result = await evaluateRoute({ ...context(), visitedKeys: new Set(["one::alias"]) });
+  assert.equal(result.target?.model, "backup");
+  assert.equal(result.action, "reroute");
+  const blocked = await evaluateRoute({ ...context(), visitedKeys: ["one::asked", "two::backup"] });
+  assert.equal(blocked.action, "exhausted");
+  const disabled = structuredClone(first);
+  disabled.candidates[1].enabled = false;
+  const ctx = context([], [disabled]);
+  assert.equal((await evaluateRoute(ctx)).target?.model, "backup");
+  assert.equal((await evaluateAllTiersHealth(ctx)).first[1].status, "disabled");
+});
+
+test("a persisted alias cooldown skips remote checks for that candidate", async () => {
+  const calls: string[] = [];
+  const ctx = context();
+  const decision = await evaluateRoute({
+    ...ctx,
+    store: { isCoolingDown: (provider, model) => model === "alias" ? {
+      provider, model, key: "one::alias", detail: "Paused", reason: "manual",
+      createdAt: "2026-10-02T01:00:00Z", expiresAt: "2026-10-02T03:00:00Z",
+    } : null },
+    healthProber: { check: async (_paseo, provider) => {
+      calls.push(provider);
+      return { healthy: true, status: "healthy", detail: "OK" };
+    } },
+  });
+  assert.deepEqual(calls, ["two"]);
+  assert.equal(decision.action, "reroute");
+  assert.equal(decision.checked[0].status, "cooldown");
+});
+
+test("unmatched request makes no provider checks", async () => {
+  const result = await evaluateRoute({ ...context(), request: { provider: "x", model: "unknown" } });
+  assert.deepEqual(result, { action: "unmatched", target: null, tier: null,
+    reason: "No tier matches requested model", checked: [] });
+});
+
+test("cross-tier fallback is opt-in, respects local-only and terminates cycles", async () => {
+  const unavailable = ["one", "two"];
+  const next = { ...first, fallbackTierId: second.id };
+  assert.equal((await evaluateRoute(context(unavailable, [next, second]))).action, "exhausted");
+  const fallback = { ...next, onAllExhausted: "fallback_tier" as const };
+  const result = await evaluateRoute({ ...context(unavailable, [fallback, second]),
+    request: { ...source, modeId: "build" } });
+  assert.equal(result.action, "reroute");
+  assert.equal(result.target?.model, "third");
+  const local = await evaluateRoute({ ...context(unavailable, [{ ...fallback, localOnly: true }, second]),
+    request: { ...source, modeId: "build" } });
+  assert.equal(local.action, "exhausted");
+  assert.equal(local.checked.length, 2);
+  const cyclic = { ...second, onAllExhausted: "fallback_tier" as const, fallbackTierId: first.id };
+  const exhausted = await evaluateRoute(context([...unavailable, "three"], [fallback, cyclic]));
+  assert.equal(exhausted.action, "exhausted");
+  assert.equal(exhausted.checked.length, 3);
+});
+
+test("read-only sources can never escalate, including custom safe permission tiers", () => {
+  for (const modeId of ["plan", "reviewer", "safe", "planning", "audit"]) {
+    const src = { ...source, modeId };
+    assert.equal(resolveTargetMode(src, alternative, catalog), "reviewer");
+    const writeOnly = structuredClone(catalog);
+    writeOnly[1].modes = [catalog[1].modes[0]];
+    assert.equal(resolveTargetMode(src, alternative, writeOnly), undefined);
+  }
+  const worker = { ...source, modeId: "full-access" };
+  assert.equal(resolveTargetMode(worker, { ...alternative, modeId: "invalid" }, catalog), "build");
+  assert.equal(resolveTargetMode(worker, { ...alternative, modeId: "reviewer" }, catalog), "reviewer");
+});
+
+test("thinking aliases, clamping and model default use only supported options", () => {
+  assert.equal(resolveTargetThinking(source, alternative, catalog), "high");
+  const custom = structuredClone(catalog);
+  const model = custom[1].models[0];
+  model.thinkingOptions = [{ id: "xhigh", label: "X" }];
+  assert.equal(resolveTargetThinking(source, alternative, custom), "xhigh");
+  model.thinkingOptions = [{ id: "extra_high", label: "X" }];
+  assert.equal(resolveTargetThinking({ ...source, thinkingOptionId: "xhigh" }, alternative, custom), "extra_high");
+  model.thinkingOptions = [{ id: "medium", label: "Medium", isDefault: true }];
+  assert.equal(resolveTargetThinking(source, alternative, custom), "medium");
+  assert.equal(resolveTargetThinking(source, alternative, []), undefined);
+});
+
+function fakePaseo(providers: object): PaseoApi {
+  return { providers } as PaseoApi;
+}
+
+test("usage isolates provider windows, caches successful snapshots and ignores unmatched subproviders", async () => {
+  let calls = 0;
+  const paseo = fakePaseo({ listUsage: async () => {
+    calls++;
+    return { providers: [
+      { providerId: "antigravity", status: "available", windows: [
+        { id: "3p-weekly", remainingPct: 1 }, { id: "gemini-5h", remainingPct: 50 }] },
+      { providerId: "opencode", status: "available", windows: [{ id: "plan-a", usedPct: 100 }, { id: "local-srv", remainingPct: 40 }] },
+    ] };
+  } });
+  const usage = createUsageReader();
+  assert.equal((await usage.assess(paseo, "antigravity", "gemini-flash", 2)).exhausted, false);
+  assert.equal((await usage.assess(paseo, "better-paseo-antigravity", "claude", 2)).exhausted, true);
+  assert.equal((await usage.assess(paseo, "opencode", "local-srv/local", 2)).remainingPct, 40);
+  assert.equal((await usage.assess(paseo, "opencode", "unmatched/example", 2)).remainingPct, null);
+  assert.equal((await usage.assess(paseo, "opencode", "plan-a/gemini", 2)).exhausted, true);
+  assert.equal(calls, 1);
+  usage.invalidate();
+  await usage.assess(paseo, "antigravity", "gpt", 2);
+  assert.equal(calls, 2);
+});
+
+test("providers reporting timeouts or errors do not poison the cache", async () => {
+  let calls = 0;
+  const paseo = fakePaseo({ listUsage: async () => {
+    if (++calls === 1) throw new Error("transient failure");
+    return { providers: [{ providerId: "demo:api", status: "available", windows: [
+      null, { id: "week", remainingPct: 15 }, { id: "hour", usedPct: 100 },
+    ] }] };
+  } });
+  const reader = createUsageReader();
+  assert.equal((await reader.assess(paseo, "Demo", "m", 2)).remainingPct, null);
+  assert.equal((await reader.assess(paseo, "Demo", "m", 2)).exhausted, true);
+  await reader.assess(paseo, "Demo", "m", 2, { forceRefresh: true });
+  assert.equal(calls, 3);
+});
+
+test("usage fails open on unsupported and timed out calls", async () => {
+  const usage = createUsageReader();
+  for (const paseo of [fakePaseo({}), fakePaseo({ listUsage: () => new Promise(() => {}) })]) {
+    const result = await usage.assess(paseo, "p", "m", 2, { timeoutMs: 5 });
+    assert.equal(result.exhausted, false);
+    assert.equal(result.remainingPct, null);
+  }
+});
+
+test("loading snapshots are never cached, and untouched provider configuration stays private", async () => {
+  let calls = 0;
+  const paseo = fakePaseo({ snapshot: async () => {
+    calls++;
+    return { loading: calls === 1, entries: calls === 2 ? [] : [
+      { provider: "one", status: "unavailable", get env(): never { throw new Error("not an allowed field"); },
+        models: [{ id: "a", label: "A" }, { id: "b", label: "B", isDefault: true }] },
+    ] };
+  } });
+  const health = createHealthProber();
+  assert.equal((await health.check(paseo, "one", "a")).status, "healthy");
+  assert.deepEqual(await health.getCatalogProviders(paseo), []);
+  assert.equal((await health.check(paseo, "one", "a")).status, "provider_unavailable");
+  const [entry] = await health.getCatalogProviders(paseo);
+  assert.deepEqual(Object.keys(entry).sort(), ["id", "label", "models", "modes", "status"]);
+  assert.equal(entry.models[0].id, "b");
+  assert.equal(calls, 3);
+});
+
+test("read-only reroutes require a catalog-confirmed mode, including explicit overrides", async () => {
+  const tier = structuredClone(first);
+  tier.candidates.unshift({ id: "unconfirmed", provider: "three", model: "third", modeId: "reviewer", enabled: true });
+  const result = await evaluateRoute(context(["one"], [tier]));
+  assert.equal(result.action, "reroute");
+  assert.equal(result.target?.provider, "two");
+  assert.equal(result.target?.modeId, "reviewer");
+  assert.equal(result.checked[1].detail, "Target provider has no confirmed read-only mode");
+  const writeOnly = structuredClone(catalog);
+  writeOnly[1].modes = [writeOnly[1].modes[0]];
+  const blocked = await evaluateRoute({ ...context(["one"], [tier]), catalog: writeOnly,
+    request: { ...source, modeId: "audit" } });
+  assert.equal(blocked.action, "exhausted");
+  assert.equal(blocked.target, null);
+});
+
+test("an unsupported explicit mode never reaches the target", async () => {
+  const tier = structuredClone(first);
+  tier.candidates[0].modeId = "does-not-exist";
+  const result = await evaluateRoute({ ...context(["one"], [tier]), request: { ...source, modeId: "worker" } });
+  assert.equal(result.target?.modeId, "build");
+});
+
+test("the route check receives only its candidate's health endpoint", async () => {
+  const url = "http://127.0.0.1:8263/status";
+  const tier = structuredClone(first);
+  tier.candidates[1].healthCheckUrl = url;
+  const checked: (string | undefined)[] = [];
+  const decision = await evaluateRoute({
+    ...context([], [tier]),
+    healthProber: { check: async (_paseo, _provider, _model, options) => {
+      checked.push(options?.healthCheckUrl);
+      return { healthy: true, status: "healthy", detail: "OK" };
+    } },
+  });
+  assert.equal(decision.action, "keep");
+  assert.deepEqual(checked, [url]);
+});
+
+test("usage requires an exact or delimited provider and does not leak across aliases", async () => {
+  const remaining = async (provider: string, providerId: string) => {
+    const api = fakePaseo({ listUsage: async () => ({ providers: [
+      { providerId, status: "available", windows: [{ id: "3p", remainingPct: 0 }] },
+    ] }) });
+    return (await createUsageReader().assess(api, provider, "claude", 0)).remainingPct;
+  };
+  for (const id of ["claude", "Claude team", "claude/org", "claude:org", "claude_daily"]) {
+    assert.equal(await remaining("claude", id), 0, id);
+  }
+  for (const id of ["claude-work", "claudex", "claude.other"]) {
+    assert.equal(await remaining("claude", id), null, id);
+  }
+  for (const from of ["antigravity", "better-paseo-antigravity"]) {
+    for (const id of ["antigravity", "better-paseo-antigravity"]) {
+      assert.equal(await remaining(from, id + "/org"), 0);
+      assert.equal(await remaining(from, id + "-work"), null);
+    }
+  }
+});
+
+test("permission ceilings apply to overrides, equivalent modes and ordered fallbacks", () => {
+  const clone = structuredClone(catalog);
+  const modes = [
+    { id: "audit", label: "Audit", permissionTier: "safe" },
+    { id: "build", label: "Build" },
+    { id: "write", label: "Write", permissionTier: "moderate" },
+    { id: "auto", label: "Auto", permissionTier: "dangerous", isUnattended: false },
+    { id: "batch", label: "Batch", permissionTier: "dangerous", isUnattended: true },
+  ];
+  clone[0].modes = modes;
+  clone[1].modes = [...modes].reverse();
+  const select = (from: string, to: string) => resolveTargetMode(
+    { ...source, modeId: from }, { ...alternative, modeId: to }, clone);
+  assert.equal(select("audit", "batch"), "audit");
+  assert.equal(select("build", "batch"), "build");
+  assert.equal(select("write", "auto"), "write");
+  assert.equal(select("auto", "batch"), "auto");
+  assert.equal(select("auto", "build"), "build");
+  assert.equal(select("batch", "batch"), "batch");
+  clone[0].modes = [...modes, { id: "worker", label: "Interactive", permissionTier: "moderate", isUnattended: false }];
+  assert.equal(select("worker", "auto"), "write");
+  assert.equal(select("worker", "batch"), "write");
+  assert.equal(resolveTargetMode({ ...source, modeId: "build" }, alternative, catalog), "reviewer");
+  for (const id of ["accept-edits", "default", "code"]) assert.equal(select(id, "batch"), "write");
+  clone[1].modes = [modes[4], modes[0]];
+  assert.equal(select("auto", "batch"), "audit");
+  clone[1].modes = [];
+  assert.equal(select("plan", "reviewer"), undefined);
+  assert.equal(select("build", "full-access"), undefined);
+  assert.equal(select("default", "worker"), undefined);
+  assert.equal(select("build", "auto"), undefined);
+  assert.equal(select("code", "build"), "build");
+});
+
+test("a provider with only higher permissions cannot be selected by implicit default", async () => {
+  const clone = structuredClone(catalog);
+  clone[1].modes = [{ id: "batch", label: "Batch", isUnattended: true }];
+  for (const modeId of ["plan", "build", "default", "auto"]) {
+    const result = await evaluateRoute({ ...context(["one"]), request: { ...source, modeId }, catalog: clone });
+    assert.equal(result.action, "exhausted", modeId);
+    assert.equal(result.target, null);
+  }
+});

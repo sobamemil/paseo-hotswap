@@ -1,0 +1,168 @@
+import { randomUUID } from "node:crypto";
+import { constants } from "node:fs";
+import { lstat, mkdir, open, rename, unlink, writeFile } from "node:fs/promises";
+import { homedir } from "node:os";
+import path from "node:path";
+import { z } from "zod";
+import { PLUGIN_ID } from "../shared/constants";
+import {
+  candidateKey, CooldownEntrySchema, RoutingEventSchema,
+  type CooldownEntry, type LimitReason, type RoutingEvent,
+} from "../shared/types";
+
+interface CooldownInput {
+  provider: string;
+  model: string;
+  reason: LimitReason;
+  detail: string;
+  expiresAt: Date;
+  now?: Date;
+}
+
+export interface CooldownStore {
+  load(): Promise<void>;
+  isCoolingDown(provider: string, model: string, now?: Date): CooldownEntry | null;
+  listActive(now?: Date): CooldownEntry[];
+  listHistory(): RoutingEvent[];
+  setCooldown(input: CooldownInput): Promise<CooldownEntry>;
+  clearCooldown(key: string): Promise<boolean>;
+  clearAllCooldowns(): Promise<number>;
+  recordEvent(event: Omit<RoutingEvent, "id" | "at"> & { at?: string }): Promise<RoutingEvent>;
+  hasHandledTurn(key: string): boolean;
+  markTurnHandled(key: string): Promise<void>;
+  getRevision(): number;
+  onChange(listener: (revision: number) => void): () => void;
+  pruneExpired(now?: Date): Promise<number>;
+}
+
+const normalizeKey = (key: string) => key.trim().toLowerCase();
+
+const stateSchema = z.object({
+  revision: z.number().int().nonnegative().default(0),
+  cooldowns: z.array(CooldownEntrySchema),
+  history: z.array(RoutingEventSchema),
+  handledTurnIds: z.array(z.string()).default([]),
+});
+type State = z.infer<typeof stateSchema>;
+function empty(): State {
+  return { revision: 0, cooldowns: [], history: [], handledTurnIds: [] };
+}
+
+export function createCooldownStore(options: { stateDir?: string } = {}): CooldownStore {
+  const paseoHome = process.env.PASEO_HOME?.trim() || path.join(homedir(), ".paseo");
+  const dir = options.stateDir ?? path.join(paseoHome, "plugin-data", PLUGIN_ID);
+  const file = path.join(dir, "state.json");
+  const listeners = new Set<(revision: number) => void>();
+  let state = empty();
+  let queue = Promise.resolve();
+  function enqueue<T>(work: () => Promise<T>): Promise<T> {
+    const next = queue.then(work);
+    queue = next.then(() => undefined, () => undefined);
+    return next;
+  }
+  async function checkPath(name: string, directory: boolean) {
+    const info = await lstat(name).catch((err: NodeJS.ErrnoException) => {
+      if (err.code === "ENOENT") return null;
+      throw err;
+    });
+    if (info && (info.isSymbolicLink() || !(directory ? info.isDirectory() : info.isFile()))) {
+      throw Object.assign(new Error("Unsafe router state path"), { code: "EINVAL" });
+    }
+  }
+  async function readState() {
+    await checkPath(dir, true);
+    await checkPath(file, false);
+    const handle = await open(file, constants.O_RDONLY | constants.O_NOFOLLOW);
+    try { return await handle.readFile("utf8"); } finally { await handle.close(); }
+  }
+  async function persist(next: State) {
+    await mkdir(dir, { recursive: true, mode: 0o700 });
+    await checkPath(dir, true);
+    await checkPath(file, false);
+    const directory = await open(dir, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW);
+    try { await directory.chmod(0o700); } finally { await directory.close(); }
+    const tmp = file + "." + process.pid + "." + randomUUID() + ".tmp";
+    try {
+      await writeFile(tmp, JSON.stringify(next), { mode: 0o600, flag: "wx" });
+      await rename(tmp, file);
+    } catch (err) {
+      await unlink(tmp).catch(() => undefined);
+      throw err;
+    }
+    state = next;
+    for (const listener of listeners) {
+      try { listener(next.revision); } catch { /* A subscriber cannot roll back a committed write. */ }
+    }
+  }
+  function change<T>(apply: (draft: State) => T, dirty: (result: T) => boolean = () => true) {
+    return enqueue(async () => {
+      const draft = structuredClone(state);
+      const result = apply(draft);
+      if (dirty(result)) {
+        draft.revision++;
+        await persist(draft);
+      }
+      return structuredClone(result);
+    });
+  }
+  function remove(match: (row: CooldownEntry) => boolean) {
+    return change(draft => {
+      const before = draft.cooldowns.length;
+      draft.cooldowns = draft.cooldowns.filter(row => !match(row));
+      return before - draft.cooldowns.length;
+    }, count => count > 0);
+  }
+  return {
+    load: () => enqueue(async () => {
+      try {
+        const loaded = stateSchema.parse(JSON.parse(await readState()));
+        loaded.history = loaded.history.slice(0, 100);
+        loaded.handledTurnIds = [...new Set(loaded.handledTurnIds)].slice(-500);
+        state = loaded;
+      } catch (err) {
+        if (err instanceof Error && "code" in err && err.code !== "ENOENT") throw err;
+        state = empty();
+        console.warn("[hotswap] Missing or invalid state. Starting clean.");
+      }
+    }),
+    isCoolingDown(provider, model, now = new Date()) {
+      const key = normalizeKey(candidateKey(provider, model));
+      const row = state.cooldowns.find(c => normalizeKey(c.key) === key && Date.parse(c.expiresAt) > now.getTime());
+      return row ? { ...row } : null;
+    },
+    listActive: (now = new Date()) =>
+      state.cooldowns.filter(c => Date.parse(c.expiresAt) > now.getTime()).map(c => ({ ...c })),
+    listHistory: () => state.history.map(e => ({ ...e })),
+    setCooldown: ({ provider, model, reason, detail, expiresAt, now = new Date() }) => change(draft => {
+      const key = normalizeKey(candidateKey(provider, model));
+      const row = CooldownEntrySchema.parse({
+        key, provider, model, reason, detail, createdAt: now.toISOString(), expiresAt: expiresAt.toISOString(),
+      });
+      draft.cooldowns = [row, ...draft.cooldowns.filter(c => normalizeKey(c.key) !== key)];
+      return row;
+    }),
+    clearCooldown: async key => (await remove(row => normalizeKey(row.key) === normalizeKey(key))) > 0,
+    clearAllCooldowns: () => remove(() => true),
+    pruneExpired: (now = new Date()) => remove(row => !(Date.parse(row.expiresAt) > now.getTime())),
+    recordEvent: event => change(draft => {
+      const row = RoutingEventSchema.parse({ ...event, id: randomUUID(), at: event.at ?? new Date().toISOString() });
+      draft.history.unshift(row);
+      draft.history.length = Math.min(draft.history.length, 100);
+      return row;
+    }),
+    hasHandledTurn: key => state.handledTurnIds.includes(key),
+    markTurnHandled: async key => {
+      await change(draft => {
+        if (draft.handledTurnIds.includes(key)) return false;
+        draft.handledTurnIds.push(key);
+        if (draft.handledTurnIds.length > 500) draft.handledTurnIds.shift();
+        return true;
+      }, Boolean);
+    },
+    getRevision: () => state.revision,
+    onChange(listener) {
+      listeners.add(listener);
+      return () => { listeners.delete(listener); };
+    },
+  };
+}

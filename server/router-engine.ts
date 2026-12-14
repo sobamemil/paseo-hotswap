@@ -1,0 +1,206 @@
+import type { PaseoApi } from "@getpaseo/client";
+import type { RouterSettings } from "../shared/settings";
+import {
+  candidateKey, type CandidateHealth, type CatalogMode, type CatalogProvider,
+  type ModelTier, type RouteCandidate,
+} from "../shared/types";
+import type { CooldownStore } from "./cooldown-store";
+import type { HealthProber } from "./health-probe";
+import type { UsageReader } from "./usage-reader";
+
+export interface RouteRequest {
+  provider: string;
+  model: string;
+  modeId?: string;
+  thinkingOptionId?: string;
+  cwd?: string;
+}
+export interface RouteDecision {
+  action: "unmatched" | "keep" | "reroute" | "exhausted";
+  tier: ModelTier | null;
+  target: RouteRequest | null;
+  reason: string;
+  checked: CandidateHealth[];
+}
+interface RouteContext {
+  settings: RouterSettings;
+  catalog: readonly CatalogProvider[];
+  store: Pick<CooldownStore, "isCoolingDown">;
+  usageReader: Pick<UsageReader, "assess">;
+  healthProber: Pick<HealthProber, "check">;
+  paseo: PaseoApi;
+  forceRefresh?: boolean;
+  cwd?: string;
+}
+type Catalog = readonly CatalogProvider[];
+const lower = (value: string) => value.trim().toLowerCase();
+const providerInfo = (catalog: Catalog, id: string) => catalog.find(p => lower(p.id) === lower(id));
+function modelInfo(catalog: Catalog, provider: string, name: string) {
+  const models = providerInfo(catalog, provider)?.models;
+  return models?.find(m => lower(m.id) === lower(name))
+    ?? models?.find(m => m.aliases.some(alias => lower(alias) === lower(name)));
+}
+function keyFor(catalog: Catalog, provider: string, name: string) {
+  return candidateKey(lower(provider), lower(modelInfo(catalog, provider, name)?.id ?? name));
+}
+
+export function findTierForRequest(
+  tiers: readonly ModelTier[], provider: string, model: string, catalog: Catalog = [],
+): ModelTier | null {
+  const key = keyFor(catalog, provider, model);
+  return tiers.find(tier => tier.candidates.some(c => keyFor(catalog, c.provider, c.model) === key)) ?? null;
+}
+
+const safeId = /^(plan|reviewer|safe|planning|read[-_ ]?only|review)$/i;
+const unattendedId = /^(full-access|worker|allowall)$/i;
+const interactiveId = /^(build|accept-edits|default|code)$/i;
+const safeTier = /^(safe|planning|read[-_ ]?only)$/i;
+
+function isReadOnlyMode(id: string | undefined, provider?: CatalogProvider) {
+  const source = provider?.modes.find(mode => mode.id === id);
+  return safeId.test(id ?? "") || safeTier.test(source?.permissionTier ?? "");
+}
+
+// Unknown target permissions cannot be assumed safe. Treat contradictory
+// target metadata conservatively, while never promoting the source.
+function modeRank(id: string, mode?: CatalogMode): number | undefined {
+  if (mode?.isUnattended || unattendedId.test(id)) return 3;
+  if (mode?.permissionTier === "dangerous") return 2;
+  if (mode?.permissionTier === "moderate" || interactiveId.test(id)) return 1;
+  if (safeId.test(id) || safeTier.test(mode?.permissionTier ?? "")) return 0;
+  if (id.toLowerCase() === "auto") return 2;
+  return undefined;
+}
+
+export function resolveTargetMode(
+  request: RouteRequest, candidate: RouteRequest, catalog: Catalog = [],
+): string | undefined {
+  const from = request.modeId ?? "";
+  const origin = providerInfo(catalog, request.provider);
+  const source = origin?.modes.find(mode => mode.id === from);
+  const modes = providerInfo(catalog, candidate.provider)?.modes ?? [];
+  const readOnly = isReadOnlyMode(from, origin);
+  const interactive = from.toLowerCase() === "build" ||
+    (source?.permissionTier === "moderate" && !source.isUnattended);
+  const limit = readOnly ? 0 : interactive ? 1 : modeRank(from, source) ?? 1;
+  const allowed = (id: string, mode?: CatalogMode) => {
+    const rank = modeRank(id, mode);
+    return rank !== undefined && rank <= limit && !(rank === 3 && source?.isUnattended === false);
+  };
+  if (!modes.length) {
+    return !readOnly && candidate.modeId && allowed(candidate.modeId) ? candidate.modeId : undefined;
+  }
+  const compatible = modes.filter(mode => allowed(mode.id, mode));
+  const preferred = compatible.find(m => m.id === candidate.modeId) ?? compatible.find(m => m.id === from);
+  if (preferred) return preferred.id;
+  for (let rank = limit; rank >= 0; rank--) {
+    const fallback = compatible.find(mode => modeRank(mode.id, mode) === rank);
+    if (fallback) return fallback.id;
+  }
+  return undefined;
+}
+
+export function resolveTargetThinking(
+  request: RouteRequest, candidate: RouteRequest, catalog: Catalog = [],
+): string | undefined {
+  const options = modelInfo(catalog, candidate.provider, candidate.model)?.thinkingOptions ?? [];
+  const desired = candidate.thinkingOptionId ?? request.thinkingOptionId;
+  if (!desired) return undefined;
+  const has = (id: string) => options.some(option => option.id === id);
+  if (has(desired)) return desired;
+  if (desired === "extra_high" && has("xhigh")) return "xhigh";
+  if (desired === "xhigh" && has("extra_high")) return "extra_high";
+  return has("high") ? "high" : options.find(option => option.isDefault)?.id;
+}
+
+async function assess(ctx: RouteContext, candidate: RouteCandidate): Promise<CandidateHealth> {
+  const { provider, model } = candidate;
+  const { settings, catalog, store, paseo, usageReader, healthProber, cwd, forceRefresh } = ctx;
+  const base = { key: candidateKey(provider, model), provider, model, cooldownExpiresAt: null, remainingPct: null };
+  if (!candidate.enabled) return { ...base, status: "disabled", detail: "Disabled" };
+  const info = modelInfo(catalog, provider, model);
+  for (const name of new Set([model, ...(info ? [info.id, ...info.aliases] : [])])) {
+    const cooldown = store.isCoolingDown(provider, name);
+    if (cooldown) return { ...base, status: "cooldown", detail: cooldown.detail || cooldown.reason,
+      cooldownExpiresAt: cooldown.expiresAt };
+  }
+  if (providerInfo(catalog, provider)?.status === "unavailable") {
+    return { ...base, status: "provider_unavailable", detail: "Provider unavailable" };
+  }
+  const [usage, probe] = await Promise.all([
+    settings.usePaseoUsageApi
+      ? usageReader.assess(paseo, provider, info?.id ?? model, settings.minRemainingPct, { forceRefresh }).catch(() => null)
+      : null,
+    healthProber.check(paseo, provider, info?.id ?? model, {
+      cwd, forceRefresh, useLocalProbes: settings.useLocalHealthProbes, healthCheckUrl: candidate.healthCheckUrl,
+    }).catch(() => null),
+  ]);
+  const remainingPct = usage?.remainingPct ?? null;
+  if (usage?.exhausted) return { ...base, status: "usage_exhausted", detail: usage.detail, remainingPct,
+    cooldownExpiresAt: usage.resetsAt };
+  return { ...base, status: probe?.status ?? "healthy", detail: probe?.detail ?? "Health unknown", remainingPct };
+}
+
+export async function evaluateRoute(input: RouteContext & {
+  request: RouteRequest;
+  visitedKeys?: ReadonlySet<string> | readonly string[];
+  visitedTierIds?: ReadonlySet<string>;
+}): Promise<RouteDecision> {
+  const { request, settings, catalog } = input;
+  const initial = findTierForRequest(settings.tiers, request.provider, request.model, catalog);
+  const checked: CandidateHealth[] = [];
+  if (!initial) return { action: "unmatched", tier: null, target: null, reason: "No tier matches requested model", checked };
+  const requested = keyFor(catalog, request.provider, request.model);
+  const readOnly = isReadOnlyMode(request.modeId, providerInfo(catalog, request.provider));
+  const seen = new Set<string>();
+  for (const key of input.visitedKeys ?? []) {
+    const split = key.indexOf("::");
+    seen.add(split === -1 ? lower(key) : keyFor(catalog, key.slice(0, split), key.slice(split + 2)));
+  }
+  const ctx = { ...input, cwd: input.cwd ?? request.cwd };
+  const tiers = new Set(input.visitedTierIds);
+  let tier: ModelTier | undefined = initial;
+  while (tier && !tiers.has(tier.id)) {
+    tiers.add(tier.id);
+    const preferred = tier === initial ? tier.candidates.find(c => c.enabled &&
+      keyFor(catalog, c.provider, c.model) === requested) : undefined;
+    const candidates = preferred ? [preferred, ...tier.candidates] : tier.candidates;
+    for (const candidate of candidates) {
+      const key = keyFor(catalog, candidate.provider, candidate.model);
+      if (seen.has(key) || !candidate.enabled) continue;
+      seen.add(key);
+      const modeId = resolveTargetMode(request, candidate, catalog);
+      if (candidate !== preferred && !modeId && (readOnly || providerInfo(catalog, candidate.provider)?.modes.length)) {
+        checked.push({ key: candidateKey(candidate.provider, candidate.model), provider: candidate.provider,
+          model: candidate.model, status: "disabled",
+          detail: readOnly ? "Target provider has no confirmed read-only mode" : "No compatible target permission mode",
+          cooldownExpiresAt: null, remainingPct: null });
+        continue;
+      }
+      const health = await assess(ctx, candidate);
+      checked.push(health);
+      if (health.status !== "healthy") continue;
+      if (candidate === preferred) {
+        const { provider, model, modeId, thinkingOptionId } = request;
+        return { action: "keep", tier, target: { provider, model, modeId, thinkingOptionId },
+          reason: "Requested model is healthy", checked };
+      }
+      return { action: "reroute", tier, target: {
+        provider: candidate.provider, model: candidate.model,
+        modeId,
+        thinkingOptionId: resolveTargetThinking(request, candidate, catalog),
+      }, reason: "Selected first healthy alternative", checked };
+    }
+    // A local-only tier never crosses the privacy boundary, even with a stale fallback ID.
+    if (tier.localOnly || tier.onAllExhausted !== "fallback_tier" || !tier.fallbackTierId) break;
+    const fallbackId: string = tier.fallbackTierId;
+    tier = settings.tiers.find(t => t.id === fallbackId);
+  }
+  return { action: "exhausted", tier: initial, target: null, reason: "No healthy candidates available", checked };
+}
+
+export async function evaluateAllTiersHealth(ctx: RouteContext): Promise<Record<string, CandidateHealth[]>> {
+  const pairs = await Promise.all(ctx.settings.tiers.map(async tier =>
+    [tier.id, await Promise.all(tier.candidates.map(c => assess(ctx, c)))] as const));
+  return Object.fromEntries(pairs);
+}

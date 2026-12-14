@@ -1,0 +1,105 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { RouterSettingsSchema } from "../shared/settings";
+import { computeCooldownExpiry, detectLimitFailure, parseResetTimestamp } from "./limit-detector";
+
+const observedAt = new Date("2026-10-08T02:00:00.000Z");
+function failed(message: string, code?: string, includeOverload?: boolean) {
+  return detectLimitFailure({ outcome: { kind: "failed", error: { code, message } },
+    turnItems: [], observedAt, includeOverload });
+}
+function completed(...turnItems: unknown[]) {
+  return detectLimitFailure({ outcome: { kind: "completed" }, turnItems, observedAt });
+}
+
+for (const [message, code, reason] of [
+  ["You reached your monthly Google AI Ultra allowance", "429", "monthly_allowance"],
+  ["Your weekly usage limit has been reached", undefined, "weekly_limit"],
+  ["You’ve hit your 5-hour limit", undefined, "quota_exhausted"],
+  ["5h usage limit reached", undefined, "quota_exhausted"],
+  ["Insufficient funds", "payment_required", "spend_cap"],
+  ["Budget reached", undefined, "spend_cap"],
+  ["Out of usage credits", undefined, "spend_cap"],
+  ["Provider denied", "insufficient_quota", "spend_cap"],
+  ["Google API response", "RESOURCE_EXHAUSTED", "quota_exhausted"],
+  ["Quota has been exceeded", undefined, "quota_exhausted"],
+  ["Try again in 45s", "usage_limit_reached", "quota_exhausted"],
+  ["HTTP 429", undefined, "rate_limit"],
+  ["Provider error", "rate_limit_exceeded", "rate_limit"],
+  ["Too many requests", undefined, "rate_limit"],
+  ["Service unavailable", "503", "provider_overload"],
+  ["Overloaded", "529", "provider_overload"],
+  ["Connection failed", "ECONNREFUSED", "provider_unreachable"],
+  ["Unresponsive ACP process", undefined, "provider_unreachable"],
+] as const) {
+  test("classifies " + message + " " + (code ?? ""), () => assert.equal(failed(message, code)?.reason, reason));
+}
+
+test("overload toggle and cancellation are authoritative", () => {
+  assert.equal(failed("Provider at capacity", "529", false), null);
+  assert.equal(detectLimitFailure({ outcome: { kind: "canceled", reason: "429" },
+    turnItems: [{ type: "error", message: "quota exhausted" }] }), null);
+});
+
+test("context and length errors never penalize a healthy provider", () => {
+  for (const detail of ["context_length_exceeded", "context window", "prompt is too long",
+    "input is too long", "maximum context", "too many tokens"]) {
+    assert.equal(failed(detail, "429"), null);
+  }
+});
+
+test("never reads tool payloads, user messages, older prose, long messages or info notifications", () => {
+  const text = "rate limit exceeded";
+  const tool = { type: "tool_call", get text(): never { throw new Error("tool text read"); }, output: text };
+  const assistant = { type: "assistant_message", text };
+  assert.equal(completed(tool, assistant), null);
+  assert.equal(completed(tool), null);
+  assert.equal(completed({ type: "user_message", text }), null);
+  assert.equal(completed({ type: "notification", level: "info", message: text }), null);
+  assert.equal(completed(assistant, { ...assistant, text: "Done" }), null);
+  assert.equal(completed({ ...assistant, text: text.padEnd(501, ".") }), null);
+  assert.equal(completed({ ...assistant, text: text.padEnd(500, ".") })?.reason, "rate_limit");
+  assert.equal(completed(tool, { type: "notification", level: "warning", message: text })?.reason, "rate_limit");
+  assert.equal(completed({ type: "error", message: "ENOTFOUND" })?.reason, "provider_unreachable");
+  assert.equal(detectLimitFailure({ outcome: { kind: "failed", error: { message: "failed" } },
+    turnItems: [tool, assistant] })?.reason, "rate_limit");
+});
+
+test("parses absolute, relative, pipe epoch and wall-clock resets", () => {
+  const iso = (message: string) => parseResetTimestamp(message, observedAt)?.toISOString();
+  assert.equal(iso("resets at 2026-10-09T10:01:02.000Z"), "2026-10-09T10:01:02.000Z");
+  assert.equal(iso("limit|1759300000"), new Date(1759300000000).toISOString());
+  assert.equal(iso("try again in 2 hours 15 minutes"), "2026-10-08T04:15:00.000Z");
+  assert.equal(iso("after 30m"), "2026-10-08T02:30:00.000Z");
+  assert.equal(iso("in 45s"), "2026-10-08T02:00:45.000Z");
+  assert.equal(iso("resets 3pm (Asia/Seoul)"), "2026-10-08T06:00:00.000Z");
+  assert.equal(iso("resets 3am (Asia/Seoul)"), "2026-10-08T18:00:00.000Z");
+  assert.equal(iso("try again at Oct 9th, 2026 4:13 AM"), new Date(2026, 9, 9, 4, 13).toISOString());
+  assert.equal(iso("resets 3pm (Invalid/TZ)"), undefined);
+  assert.equal(iso("no time specified"), undefined);
+});
+
+test("future reset beats TTL; expired resets and transient errors use category settings", () => {
+  const settings = RouterSettingsSchema.parse({});
+  const expiry = (s: string) => computeCooldownExpiry(failed(s)!, settings, observedAt).toISOString();
+  assert.equal(expiry("quota exceeded in 30m"), "2026-10-08T02:30:00.000Z");
+  assert.equal(expiry("monthly limit"), "2026-10-09T02:00:00.000Z");
+  assert.equal(expiry("429 |1759300000"), "2026-10-08T02:15:00.000Z");
+  assert.equal(expiry("503"), "2026-10-08T02:05:00.000Z");
+});
+
+test("completed replies must be standalone error notices, not explanations or code", () => {
+  const reply = (text: string) => ({ type: "assistant_message", text });
+  for (const text of ["Here is what HTTP 429 means.", "HTTP 429 means too many requests.",
+    "Rate limit is a server policy.", "I fixed the quota exceeded error.", "Error: see ```HTTP 429```"]) {
+    assert.equal(completed(reply(text)), null, text);
+  }
+  for (const text of ["HTTP 429", "  Rate limit exceeded.  ", "[System Error] Too many requests",
+    "You’ve hit your 5-hour limit", "Monthly quota reached", "Budget exceeded", "Overloaded"]) {
+    assert(completed(reply(text)), text);
+  }
+  assert.equal(completed({ type: "tool_call" }, reply("HTTP 429")), null);
+  assert.equal(completed({ type: "error", message: "server reported 429" }, reply("Done"))?.reason, "rate_limit");
+  assert.equal(detectLimitFailure({ outcome: { kind: "failed", error: { message: "failed" } },
+    turnItems: [reply("diagnostic ".repeat(100) + "```HTTP 429```")] })?.reason, "rate_limit");
+});

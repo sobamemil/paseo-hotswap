@@ -1,0 +1,74 @@
+import { defineRpc, defineSubscription } from "@getpaseo/plugin";
+import { z } from "zod";
+import {
+  CatalogProviderSchema,
+  LimitReasonSchema,
+  ModelTierSchema,
+  RouterStateSnapshotSchema,
+  TestRouteResultSchema,
+} from "./types";
+
+export const getStateRpc = defineRpc({
+  name: "router.get_state",
+  input: z.object({ refreshHealth: z.boolean().optional() }),
+  output: RouterStateSnapshotSchema,
+});
+
+export const getCatalogRpc = defineRpc({
+  name: "router.get_catalog",
+  input: z.object({ refresh: z.boolean().optional() }),
+  output: z.object({
+    providers: z.array(CatalogProviderSchema),
+    fetchedAt: z.string(),
+  }),
+});
+
+export const suggestTiersRpc = defineRpc({
+  name: "router.suggest_tiers",
+  input: z.object({ refresh: z.boolean().optional() }),
+  output: z.object({
+    tiers: z.array(ModelTierSchema),
+    detectedModels: z.number().int().min(0),
+  }),
+});
+
+export const clearCooldownRpc = defineRpc({
+  name: "router.clear_cooldown",
+  input: z.object({ key: z.string().min(1) }),
+  output: z.object({ cleared: z.boolean() }),
+});
+
+export const clearAllCooldownsRpc = defineRpc({
+  name: "router.clear_all_cooldowns",
+  input: z.object({}),
+  output: z.object({ clearedCount: z.number().int().min(0) }),
+});
+
+export const setManualCooldownRpc = defineRpc({
+  name: "router.set_manual_cooldown",
+  input: z.object({
+    provider: z.string().min(1),
+    model: z.string().min(1),
+    durationMinutes: z.number().int().min(1).max(43200),
+    reason: LimitReasonSchema.default("manual"),
+    detail: z.string().max(240).default("Manual cooldown from UI"),
+  }),
+  output: z.object({ key: z.string(), expiresAt: z.string() }),
+});
+
+export const testRouteRpc = defineRpc({
+  name: "router.test_route",
+  input: z.object({
+    provider: z.string().min(1),
+    model: z.string().min(1),
+    modeId: z.string().optional(),
+    thinkingOptionId: z.string().optional(),
+  }),
+  output: TestRouteResultSchema,
+});
+
+export const changesSubscription = defineSubscription({
+  name: "router.changes",
+  input: z.object({}),
+  event: z.object({ revision: z.number().int() }),
+});

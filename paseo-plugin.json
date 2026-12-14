@@ -1,0 +1,23 @@
+{
+  "id": "hotswap",
+  "name": "HotSwap",
+  "description": "Automatically reroute Paseo tasks across model tiers before start or mid-turn when quotas run out or providers go offline.",
+  "icon": "assets/icon.png",
+  "media": [
+    "assets/screenshot-status-en.png",
+    "assets/screenshot-settings-en.png"
+  ],
+  "requirements": {
+    "paseo": ">=0.20.3"
+  },
+  "translations": {
+    "ko": {
+      "name": "HotSwap",
+      "description": "모델 쿼터 소진이나 공급자 오류 시 동급 티어의 다음 모델로 시작 전 우회 및 실행 중 자동 전환을 수행합니다.",
+      "media": [
+        "assets/screenshot-status-ko.png",
+        "assets/screenshot-settings-ko.png"
+      ]
+    }
+  }
+}

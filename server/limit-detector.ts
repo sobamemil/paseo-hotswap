@@ -1,0 +1,141 @@
+import type { PluginTurnOutcome } from "@getpaseo/plugin/server";
+import type { RouterSettings } from "../shared/settings";
+import type { LimitReason } from "../shared/types";
+
+export interface LimitDetection {
+  reason: LimitReason;
+  resetAt: Date | null;
+  detail: string;
+}
+
+const monthNames = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"];
+
+// Convert a provider's local reset time to an instant without changing process TZ.
+function wallClock(match: RegExpMatchArray, observedAt: Date): Date | null {
+  const [, month, day, year, hour, minutes, meridiem, zone] = match;
+  const h = Number(hour), m = Number(minutes ?? 0);
+  if (m > 59 || (meridiem ? h < 1 || h > 12 : h > 23)) return null;
+  const hours = meridiem ? h % 12 + (meridiem.toLowerCase() === "pm" ? 12 : 0) : h;
+  try {
+    const fmt = new Intl.DateTimeFormat("en-US", {
+      timeZone: zone, year: "numeric", month: "numeric", day: "numeric",
+      hour: "numeric", minute: "numeric", second: "numeric", hourCycle: "h23",
+    });
+    const asWall = (instant: Date) => {
+      const p = Object.fromEntries(fmt.formatToParts(instant).map(part => [part.type, Number(part.value)]));
+      return Date.UTC(p.year, p.month - 1, p.day, p.hour, p.minute, p.second);
+    };
+    const today = new Date(asWall(observedAt));
+    const local = new Date(Date.UTC(
+      year ? Number(year) : today.getUTCFullYear(),
+      month ? monthNames.indexOf(month.slice(0, 3).toLowerCase()) : today.getUTCMonth(),
+      day ? Number(day) : today.getUTCDate(), hours, m,
+    ));
+    if (day && local.getUTCDate() !== Number(day)) return null;
+    if (!year && local.getTime() <= today.getTime()) {
+      if (month) local.setUTCFullYear(local.getUTCFullYear() + 1);
+      else local.setUTCDate(local.getUTCDate() + 1);
+    }
+    let utc = local.getTime();
+    for (let i = 0; i < 3; i++) {
+      const offset = local.getTime() - asWall(new Date(utc));
+      if (offset === 0) return new Date(utc);
+      utc += offset;
+    }
+  } catch { /* Ignore invalid provider time zones. */ }
+  return null;
+}
+
+export function parseResetTimestamp(text: string, observedAt: Date): Date | null {
+  const iso = text.match(/\b\d{4}-\d\d-\d\d[T ]\d\d:\d\d(?::\d\d(?:\.\d+)?)?(?:Z|[+-]\d\d:?\d\d)?\b/i);
+  if (iso && Number.isFinite(Date.parse(iso[0]))) return new Date(iso[0]);
+  const epoch = text.match(/\|\s*(\d{13}|\d{10})\b/);
+  if (epoch) return new Date(Number(epoch[1]) * (epoch[1].length === 10 ? 1000 : 1));
+  const relative = text.match(/\b(?:in|after|retry-after:?)\s+((?:\d+(?:\.\d+)?\s*(?:days?|d|hours?|hrs?|h|minutes?|mins?|m|seconds?|secs?|s)\b[,\s]*)+)/i);
+  if (relative) {
+    let ms = 0;
+    for (const part of relative[1].toLowerCase().matchAll(/(\d+(?:\.\d+)?)\s*([dhms])/g)) {
+      const factor = { d: 86400, h: 3600, m: 60, s: 1 }[part[2]];
+      if (factor) ms += Number(part[1]) * factor * 1000;
+    }
+    const reset = new Date(observedAt.getTime() + ms);
+    if (Number.isFinite(reset.getTime())) return reset;
+  }
+  const clock = text.match(/\b(?:resets?|try again|available again)(?:\s+at)?\s*:?\s*(?:(Jan\w*|Feb\w*|Mar\w*|Apr\w*|May|Jun\w*|Jul\w*|Aug\w*|Sep\w*|Oct\w*|Nov\w*|Dec\w*)\s+(\d{1,2})(?:st|nd|rd|th)?(?:,?\s+(\d{4}))?(?:\s+at)?\s+)?(\d{1,2})(?::(\d\d))?\s*(am|pm)?\b(?:\s*\(([A-Za-z0-9_+/-]+)\))?/i);
+  return clock && (clock[5] || clock[6]) ? wallClock(clock, observedAt) : null;
+}
+
+const contextError = /\b(?:context (?:length|window)|(?:prompt|input) (?:is )?too long|maximum context|too many tokens)\b/i;
+const patterns: [LimitReason, RegExp][] = [
+  ["monthly_allowance", /\b(?:monthly\b.{0,120}\b(?:allowance|quota|limit)|reached your monthly)\b/i],
+  ["weekly_limit", /\bweekly (?:usage )?(?:limit|quota)\b/i],
+  ["spend_cap", /\b(?:spend(?:ing)? (?:cap|limit)|budget (?:reached|exceeded|exhausted)|out of (?:usage )?credits|credit balance|insufficient quota|payment required)\b/i],
+  ["quota_exhausted", /\b(?:quota (?:has been )?(?:reached|exceeded|exhausted)|resource exhausted|usage limit (?:reached|exceeded)|(?:5|five) ?(?:hours?|h) (?:usage )?limit|you(?:['’]?ve| have)? (?:hit|reached) your (?:usage |session |daily |5 hour |five hour )?limit)\b/i],
+  ["rate_limit", /\b(?:rate limit(?:ed|ing)?|too many requests|429)\b/i],
+  ["provider_overload", /\b(?:overloaded|529|503|service unavailable|temporarily unavailable|(?:at |over )?capacity)\b/i],
+  ["provider_unreachable", /\b(?:ECONNREFUSED|ENOTFOUND|ETIMEDOUT|socket hang up|unresponsive acp process|failed to connect)\b/i],
+];
+
+// Completed turns may legitimately discuss provider failures. Only a short
+// standalone stop notice is evidence without an error event.
+const stopNotice = /^(?:\[System Error\]|Error:|HTTP\s+\d{3}|You(?:['’]?ve| have)\s+(?:hit|reached)|(?:Monthly|Weekly|Daily|Session|Usage|Rate)\s+(?:allowance|limit|quota)|Quota\s+(?:exceeded|reached|exhausted)|Too many requests|Service unavailable|Temporarily unavailable|Overloaded|Insufficient quota|Credit balance|Spending cap|Budget\s+(?:reached|exceeded|exhausted))(?=$|[\s.,:!(])/i;
+
+function isStopNotice(text: string) {
+  const message = text.trim();
+  if (message.length > 500 || message.includes("```")) return false;
+  const prefix = stopNotice.exec(message)?.[0];
+  if (!prefix) return false;
+  const rest = message.slice(prefix.length);
+  return !/^\s*(?:[:,-]\s*)?(?:(?:errors?|responses?)\s+)?(?:means?|is|are|refers? to|indicates?|occurs?|happens?|explained)\b/i.test(rest);
+}
+
+function isItem(item: unknown): item is Record<string, unknown> {
+  return typeof item === "object" && item !== null;
+}
+
+export function detectLimitFailure(params: {
+  outcome: PluginTurnOutcome;
+  turnItems: readonly unknown[];
+  observedAt?: Date;
+  includeOverload?: boolean;
+}): LimitDetection | null {
+  const { outcome, turnItems, observedAt = new Date(), includeOverload = true } = params;
+  if (outcome.kind === "canceled") return null;
+  const signals: string[] = [];
+  if (outcome.kind === "failed") signals.push(outcome.error.code ?? "", outcome.error.message);
+  const items = turnItems.filter(isItem);
+  for (const item of items) {
+    if (item.type !== "error" && !(item.type === "notification" && item.level !== "info")) continue;
+    if (typeof item.code === "string") signals.push(item.code);
+    if (typeof item.message === "string") signals.push(item.message);
+    else if (typeof item.text === "string") signals.push(item.text);
+  }
+  const closing = items.at(-1);
+  if (closing?.type === "assistant_message" && typeof closing.text === "string") {
+    if (outcome.kind === "failed" || (!items.some(item => item.type === "tool_call") && isStopNotice(closing.text))) {
+      signals.push(closing.text);
+    }
+  }
+  const raw = signals.join("\n");
+  const normalized = raw.replace(/[_-]+/g, " ").replace(/\s+/g, " ");
+  if (contextError.test(normalized)) return null;
+  for (const [reason, pattern] of patterns) {
+    if (reason === "provider_overload" && !includeOverload) continue;
+    if (pattern.test(normalized)) {
+      // Store a bounded category only, never raw prompts or provider diagnostics.
+      return { reason, resetAt: parseResetTimestamp(raw, observedAt), detail: reason.replaceAll("_", " ") };
+    }
+  }
+  return null;
+}
+
+export function computeCooldownExpiry(detection: LimitDetection, settings: RouterSettings, observedAt = new Date()): Date {
+  if (detection.resetAt && detection.resetAt > observedAt) return detection.resetAt;
+  const { reason } = detection;
+  const minutes = reason === "provider_overload" || reason === "provider_unreachable"
+    ? settings.defaultOverloadCooldownMin
+    : reason === "monthly_allowance" || reason === "weekly_limit" || reason === "spend_cap"
+      ? settings.defaultMonthlyCooldownHours * 60
+      : settings.defaultRateLimitCooldownMin;
+  return new Date(observedAt.getTime() + minutes * 60_000);
+}
