@@ -68,3 +68,49 @@ test("generic local engines and custom or opencode open-weight families stay loc
   }
   assert.equal(suggestStarterTiers([provider("other", "model")]).tiers[0].localOnly, false);
 });
+
+test("role preset separates orchestrator, worker, reviewer, and local with zero overlap", () => {
+  const input = [
+    provider("cloud", "gemini-4-neon", "gemini-2.5-pro", "gpt-5", "o3", "o4",
+      "gpt-5-codex", "gpt-5-mini", "gpt-5-nano", "o3-mini", "o4-mini", "claude-sonnet",
+      "claude-haiku", "gemini-4-hydrogen", "gemini-2.5-flash", "gpt-6-astra", "unclassified-cloud",
+      "claude-opus", "gemini-4-carbon", "o1", "deepseek-reasoner", "gpt-5-reviewer", "worker-reviewer"),
+    provider("ollama", "llama-small"),
+    provider("custom", "qwen-4"),
+  ];
+  const result = suggestStarterTiers(input, "role");
+  assert.equal(result.detectedModels, 24);
+  assert.deepEqual(
+    result.tiers.map(tier => tier.id),
+    ["tier-orchestrator", "tier-worker", "tier-reviewer", "tier-local"],
+  );
+  const [orchestrator, worker, reviewer, local] = result.tiers;
+  assert.deepEqual(orchestrator.candidates.map(c => c.model), ["gemini-4-neon", "gemini-2.5-pro", "gpt-5", "o3", "o4"]);
+  assert.deepEqual(
+    worker.candidates.map(c => c.model),
+    ["gpt-5-codex", "gpt-5-mini", "gpt-5-nano", "o3-mini", "o4-mini", "claude-sonnet"],
+  );
+  assert.deepEqual(
+    reviewer.candidates.map(c => c.model),
+    ["claude-opus", "gemini-4-carbon", "o1", "deepseek-reasoner", "gpt-5-reviewer", "worker-reviewer"],
+  );
+  assert.deepEqual(local.candidates.map(c => c.model), ["llama-small", "qwen-4"]);
+
+  const allIds = result.tiers.flatMap(tier => tier.candidates.map(c => c.id));
+  assert.equal(new Set(allIds).size, allIds.length);
+  assert.equal(orchestrator.candidates[0].thinkingOptionId, "high");
+  assert.equal(worker.candidates[0].thinkingOptionId, "medium");
+  assert.equal(reviewer.candidates[0].thinkingOptionId, "high");
+  assert.equal(local.candidates[0].thinkingOptionId, "medium");
+  assert.equal(local.localOnly, true);
+  assert.equal(orchestrator.localOnly, false);
+  for (const tier of result.tiers) assert(ModelTierSchema.safeParse(tier).success);
+});
+
+test("role preset handles smaller provider sets and routes unclassified cloud models to worker", () => {
+  const small = suggestStarterTiers([provider("cloud", "gpt-4o", "claude-sonnet"), provider("mlx", "qwen-3")], "role");
+  assert.deepEqual(small.tiers.map(tier => tier.id), ["tier-worker", "tier-local"]);
+  assert.deepEqual(small.tiers[0].candidates.map(c => c.model), ["gpt-4o", "claude-sonnet"]);
+  assert.equal(small.tiers[1].localOnly, true);
+  assert.deepEqual(suggestStarterTiers([], "role"), { tiers: [], detectedModels: 0 });
+});

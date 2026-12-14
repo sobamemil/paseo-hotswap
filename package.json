@@ -1,6 +1,6 @@
 {
   "name": "paseo-hotswap",
-  "version": "0.1.3",
+  "version": "0.2.0",
   "description": "Automatically switches to your next backup model when your current model hits a quota limit or goes offline.",
   "license": "MIT",
   "repository": {

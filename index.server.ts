@@ -39,9 +39,9 @@ export default function contribute(server: PluginServerContext) {
     providers: await buildCatalog(paseo, healthProber, { forceRefresh: refresh }),
     fetchedAt: new Date().toISOString(),
   }));
-  server.handle(suggestTiersRpc, async ({ refresh }, { paseo }) => {
+  server.handle(suggestTiersRpc, async ({ refresh, preset }, { paseo }) => {
     const providers = await buildCatalog(paseo, healthProber, { forceRefresh: refresh });
-    return suggestStarterTiers(providers);
+    return suggestStarterTiers(providers, preset ?? "tier");
   });
   server.handle(getStateRpc, async ({ refreshHealth }, { paseo }) => {
     const settings = await getSettings();

@@ -184,11 +184,11 @@ function CooldownModal({ providers, onClose, apply, busy }: {
         <SettingsCard>
           <ModelFields providers={providers} choice={choice} onChange={setChoice} />
           <SettingsSelect label={t("cooldown.duration")} value={duration} onValueChange={setDuration}
-            options={[5, 15, 60, 1440].map(value => ({
+            options={[15, 60, 1440].map(value => ({
               value: String(value),
               label: value >= 60 ? t("common.hours", { value: value / 60 }) : t("common.minutes", { value }),
             }))} />
-          <SettingsAction label={t("cooldown.now")} actionLabel={t("cooldown.apply")}
+          <SettingsAction label={t("cooldown.now")} hint={t("cooldown.skipHint")} actionLabel={t("cooldown.apply")}
             onPress={() => apply({ provider: choice.provider.trim(), model: choice.model.trim(), durationMinutes: Number(duration) })}
             disabled={!choice.provider.trim() || !choice.model.trim() || busy} />
         </SettingsCard>
@@ -299,6 +299,7 @@ export function RouterStatusScreen({ host, layout, theme, navigation, openSettin
   const setManual = useRpc(setManualCooldownRpc);
   const [showManual, setShowManual] = useState(false);
   const [tab, setTab] = useState<"tiers" | "activity" | "simulator">("tiers");
+  const [collapsed, setCollapsed] = useState<Record<string, boolean>>({});
   const toast = useToast();
   const cache = useQueryClient();
   const stateKey = [...routerKey(host.id), "state"];
@@ -614,7 +615,13 @@ export function RouterStatusScreen({ host, layout, theme, navigation, openSettin
         })}
       </View>
 
-      {tab === "tiers" && (
+      {tab === "tiers" && (() => {
+        const allCollapsed = resolvedTiers.length > 1 && resolvedTiers.every(({ tier }) => Boolean(collapsed[tier.id]));
+        const toggleAllCollapsed = () => {
+          const next = !allCollapsed;
+          setCollapsed(Object.fromEntries(resolvedTiers.map(({ tier }) => [tier.id, next])));
+        };
+        return (
         <View style={{ gap: 14 }}>
           {settings.status !== "ready" && (
             <Text style={{ fontSize: 13, color: colors.foregroundMuted }}>
@@ -641,7 +648,26 @@ export function RouterStatusScreen({ host, layout, theme, navigation, openSettin
               )}
             </View>
           )}
+          {resolvedTiers.length > 1 && (
+            <View style={{ flexDirection: "row", justifyContent: "flex-end" }}>
+              <Pressable accessibilityRole="button"
+                accessibilityLabel={t(allCollapsed ? "tier.expandAll" : "tier.collapseAll")}
+                onPress={toggleAllCollapsed}
+                style={({ pressed }) => ({
+                  minHeight: 28, paddingHorizontal: 10, borderRadius: 7, borderWidth: 1,
+                  borderColor: colors.border, backgroundColor: colors.surface1,
+                  flexDirection: "row", alignItems: "center", gap: 5,
+                  opacity: pressed ? 0.7 : 1,
+                })}>
+                <Icon name={allCollapsed ? "ChevronDown" : "ChevronUp"} size={13} color={colors.foregroundMuted} />
+                <Text style={{ fontSize: 12, fontWeight: "500", color: colors.foregroundMuted }}>
+                  {t(allCollapsed ? "tier.expandAll" : "tier.collapseAll")}
+                </Text>
+              </Pressable>
+            </View>
+          )}
           {resolvedTiers.map(({ tier, entries, activePickIndex, fallbackTarget }) => {
+            const isCollapsed = Boolean(collapsed[tier.id]);
             const activeEntry = activePickIndex >= 0 ? entries[activePickIndex] : null;
             const activeLabel = activeEntry ? (activeEntry.candidate.label || activeEntry.display.modelLabel) : "";
             const routeDotColor = activePickIndex === 0 ? colors.statusSuccess :
@@ -654,16 +680,28 @@ export function RouterStatusScreen({ host, layout, theme, navigation, openSettin
                 backgroundColor: colors.surface1, borderRadius: 14, borderWidth: 1,
                 borderColor: colors.border, overflow: "hidden",
               }}>
-                {/* Card Header */}
-                <View style={{
-                  paddingHorizontal: 16, paddingVertical: 12,
-                  flexDirection: layout.compact ? "column" : "row",
-                  justifyContent: "space-between",
-                  alignItems: layout.compact ? "flex-start" : "center",
-                  gap: 8,
-                }}>
+                {/* Clickable Card Header */}
+                <Pressable accessibilityRole="button" accessibilityState={{ expanded: !isCollapsed }}
+                  onPress={() => setCollapsed(prev => ({ ...prev, [tier.id]: !prev[tier.id] }))}
+                  style={({ pressed }) => ({
+                    paddingHorizontal: 16, paddingVertical: 12,
+                    flexDirection: layout.compact ? "column" : "row",
+                    justifyContent: "space-between",
+                    alignItems: layout.compact ? "flex-start" : "center",
+                    gap: 8,
+                    opacity: pressed ? 0.78 : 1,
+                  })}>
                   <View style={{ flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: 8 }}>
+                    <Icon name={isCollapsed ? "ChevronRight" : "ChevronDown"} size={16} color={colors.foregroundMuted} />
                     <Text style={{ fontSize: 15, fontWeight: "700", color: colors.foreground }}>{tier.name}</Text>
+                    <View style={{
+                      backgroundColor: colors.surface2, borderRadius: 6,
+                      paddingHorizontal: 7, paddingVertical: 2,
+                    }}>
+                      <Text style={{ fontSize: 11, fontWeight: "600", color: colors.foregroundMuted }}>
+                        {t("tier.countCompact", { count: entries.length })}
+                      </Text>
+                    </View>
                     {tier.localOnly ? (
                       <View style={{
                         backgroundColor: colors.surface2, borderRadius: 6,
@@ -696,9 +734,9 @@ export function RouterStatusScreen({ host, layout, theme, navigation, openSettin
                       {routeText}
                     </Text>
                   </View>
-                </View>
+                </Pressable>
 
-                {!entries.length && (
+                {!isCollapsed && !entries.length && (
                   <View style={{
                     paddingHorizontal: 16, paddingVertical: 12,
                     borderTopWidth: 1, borderTopColor: colors.border,
@@ -708,7 +746,7 @@ export function RouterStatusScreen({ host, layout, theme, navigation, openSettin
                 )}
 
                 {/* Candidate Rows */}
-                {entries.map(({ candidate, index, display, status, cooling, isReady }) => {
+                {!isCollapsed && entries.map(({ candidate, index, display, status, cooling, isReady }) => {
                   const isPick = index === activePickIndex;
                   const isDimmed = !isReady;
                   const detailText = cooling
@@ -719,10 +757,19 @@ export function RouterStatusScreen({ host, layout, theme, navigation, openSettin
                       ? nonRedundantDetail(status?.detail, redundantHealthLabels, t)
                       : "";
 
-                  const showQuickPause = !cooling && candidate.enabled && (!status || status.status === "healthy");
                   const pct = status?.remainingPct != null
                     ? Math.max(0, Math.min(100, Math.round(status.remainingPct)))
                     : null;
+                  const providerInfo = providers.find(p => p.id.toLowerCase() === candidate.provider.toLowerCase());
+                  const modelInfo = providerInfo?.models.find(
+                    m => m.id.toLowerCase() === candidate.model.toLowerCase()
+                      || m.aliases.some(a => a.toLowerCase() === candidate.model.toLowerCase()),
+                  );
+                  const thinkingLabel = candidate.thinkingOptionId
+                    ? (modelInfo?.thinkingOptions.find(
+                      o => o.id.toLowerCase() === candidate.thinkingOptionId?.toLowerCase(),
+                    )?.label || candidate.thinkingOptionId)
+                    : "";
 
                   return (
                     <View key={candidate.id} style={{
@@ -772,12 +819,12 @@ export function RouterStatusScreen({ host, layout, theme, navigation, openSettin
                             )}
                           </View>
                           <Text style={{ fontSize: 12, color: colors.foregroundMuted }}>
-                            {display.providerLabel}{detailText ? ` · ${detailText}` : ""}
+                            {[display.providerLabel, thinkingLabel, detailText].filter(Boolean).join(" · ")}
                           </Text>
                         </View>
                       </View>
 
-                      {/* Right Side: Crisp Status & Quota + Contextual Action */}
+                      {/* Right Side: Crisp Status & Quota + Contextual Resume */}
                       <View style={{
                         flexDirection: "row", alignItems: "center",
                         justifyContent: layout.compact ? "space-between" : "flex-end", gap: 10,
@@ -828,13 +875,17 @@ export function RouterStatusScreen({ host, layout, theme, navigation, openSettin
                               {pct}%
                             </Text>
                           </View>
-                        ) : (
+                        ) : isPick ? (
                           <Text style={{ fontSize: 12, fontWeight: "600", color: colors.statusSuccess }}>
                             ● {t("health.ready")}
                           </Text>
+                        ) : (
+                          <Text style={{ fontSize: 12, fontWeight: "500", color: colors.foregroundMuted }}>
+                            {t("health.backup")}
+                          </Text>
                         )}
 
-                        {cooling ? (
+                        {cooling && (
                           <Pressable accessibilityRole="button" accessibilityLabel={t("cooldown.clear")}
                             disabled={busy || !data} onPress={() => clear.mutate(cooling.key)}
                             style={({ pressed }) => ({
@@ -847,22 +898,7 @@ export function RouterStatusScreen({ host, layout, theme, navigation, openSettin
                               {t("cooldown.clear")}
                             </Text>
                           </Pressable>
-                        ) : showQuickPause ? (
-                          <Pressable accessibilityRole="button" accessibilityLabel={t("cooldown.quick")}
-                            disabled={busy || !data}
-                            onPress={() => pause.mutate({
-                              provider: candidate.provider, model: candidate.model, durationMinutes: 15,
-                            })}
-                            style={({ pressed }) => ({
-                              minHeight: 28, paddingHorizontal: 9, borderRadius: 7, borderWidth: 1,
-                              borderColor: colors.border, backgroundColor: "transparent",
-                              flexDirection: "row", alignItems: "center", gap: 5,
-                              opacity: busy || !data ? 0.4 : pressed ? 0.7 : 1,
-                            })}>
-                            <Icon name="Clock" size={12} color={colors.foregroundMuted} />
-                            <Text style={{ fontSize: 12, color: colors.foregroundMuted }}>{t("cooldown.quick")}</Text>
-                          </Pressable>
-                        ) : null}
+                        )}
                       </View>
                     </View>
                   );
@@ -872,7 +908,8 @@ export function RouterStatusScreen({ host, layout, theme, navigation, openSettin
           })}
           {catalog.isError && <Text style={{ fontSize: 12, color: colors.foregroundMuted }}>{t("screen.catalogError")}</Text>}
         </View>
-      )}
+        );
+      })()}
 
       {tab === "activity" && (
         <View style={{

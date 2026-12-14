@@ -23,9 +23,15 @@ export const getCatalogRpc = defineRpc({
   }),
 });
 
+export const SuggestionPresetSchema = z.enum(["tier", "role"]);
+export type SuggestionPreset = z.infer<typeof SuggestionPresetSchema>;
+
 export const suggestTiersRpc = defineRpc({
   name: "router.suggest_tiers",
-  input: z.object({ refresh: z.boolean().optional() }),
+  input: z.object({
+    refresh: z.boolean().optional(),
+    preset: SuggestionPresetSchema.optional(),
+  }),
   output: z.object({
     tiers: z.array(ModelTierSchema),
     detectedModels: z.number().int().min(0),
