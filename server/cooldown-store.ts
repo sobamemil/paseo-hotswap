@@ -17,6 +17,18 @@ interface CooldownInput {
   detail: string;
   expiresAt: Date;
   now?: Date;
+  resetKnown?: boolean;
+}
+
+export interface HandoffRecord {
+  replacementAgentId: string;
+  lastUserMessageAt: string | null;
+  fromKey: string;
+}
+
+export interface HandoffRecordContext {
+  lastUserMessageAt?: string | null;
+  fromKey?: string;
 }
 
 export interface CooldownStore {
@@ -33,7 +45,8 @@ export interface CooldownStore {
   hasRelayedOrigin(originId: string): boolean;
   markOriginRelayed(originId: string): Promise<boolean>;
   getHandoffTarget(sourceAgentId: string): string | undefined;
-  recordHandoffTarget(sourceAgentId: string, replacementAgentId: string): void;
+  getHandoffRecord(sourceAgentId: string): HandoffRecord | undefined;
+  recordHandoffTarget(sourceAgentId: string, replacementAgentId: string, context?: HandoffRecordContext): void;
   getRevision(): number;
   onChange(listener: (revision: number) => void): () => void;
   pruneExpired(now?: Date): Promise<number>;
@@ -58,7 +71,7 @@ export function createCooldownStore(options: { stateDir?: string } = {}): Cooldo
   const dir = options.stateDir ?? path.join(paseoHome, "plugin-data", PLUGIN_ID);
   const file = path.join(dir, "state.json");
   const listeners = new Set<(revision: number) => void>();
-  const handoffTargets = new Map<string, string>();
+  const handoffTargets = new Map<string, HandoffRecord>();
   let state = empty();
   let queue = Promise.resolve();
   function enqueue<T>(work: () => Promise<T>): Promise<T> {
@@ -139,10 +152,17 @@ export function createCooldownStore(options: { stateDir?: string } = {}): Cooldo
     listActive: (now = new Date()) =>
       state.cooldowns.filter(c => Date.parse(c.expiresAt) > now.getTime()).map(c => ({ ...c })),
     listHistory: () => state.history.map(e => ({ ...e })),
-    setCooldown: ({ provider, model, reason, detail, expiresAt, now = new Date() }) => change(draft => {
+    setCooldown: ({ provider, model, reason, detail, expiresAt, now = new Date(), resetKnown = false }) => change(draft => {
       const key = normalizeKey(candidateKey(provider, model));
       const row = CooldownEntrySchema.parse({
-        key, provider, model, reason, detail, createdAt: now.toISOString(), expiresAt: expiresAt.toISOString(),
+        key,
+        provider,
+        model,
+        reason,
+        detail,
+        createdAt: now.toISOString(),
+        expiresAt: expiresAt.toISOString(),
+        resetKnown: Boolean(resetKnown),
       });
       draft.cooldowns = [row, ...draft.cooldowns.filter(c => normalizeKey(c.key) !== key)];
       return row;
@@ -172,13 +192,23 @@ export function createCooldownStore(options: { stateDir?: string } = {}): Cooldo
       if (draft.relayedOriginIds.length > 500) draft.relayedOriginIds.shift();
       return true;
     }, Boolean),
-    getHandoffTarget: sourceAgentId => handoffTargets.get(sourceAgentId),
-    recordHandoffTarget(sourceAgentId, replacementAgentId) {
+    getHandoffTarget: sourceAgentId => handoffTargets.get(sourceAgentId)?.replacementAgentId,
+    getHandoffRecord(sourceAgentId) {
+      const record = handoffTargets.get(sourceAgentId);
+      return record ? { ...record } : undefined;
+    },
+    recordHandoffTarget(sourceAgentId, replacementAgentId, context) {
       handoffTargets.delete(sourceAgentId);
-      handoffTargets.set(sourceAgentId, replacementAgentId);
+      handoffTargets.set(sourceAgentId, {
+        replacementAgentId,
+        lastUserMessageAt: context?.lastUserMessageAt ?? null,
+        fromKey: context?.fromKey ?? "",
+      });
       if (handoffTargets.size > 500) {
         const oldest = handoffTargets.keys().next().value;
-        if (oldest !== undefined) handoffTargets.delete(oldest);
+        if (oldest !== undefined) {
+          handoffTargets.delete(oldest);
+        }
       }
     },
     getRevision: () => state.revision,

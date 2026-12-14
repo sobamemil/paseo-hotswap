@@ -5,17 +5,20 @@ import type { RouterSettings } from "../shared/settings";
 import { candidateKey } from "../shared/types";
 import { buildCatalog } from "./catalog";
 import {
-  appendNotice, executeMidflightHandoff, NS, redactSecrets, relayHandoffResultToParent,
+  appendNotice, executeMidflightHandoff, NS, readValidatedFailbackContext, redactSecrets, relayHandoffResultToParent,
   waitForHandoffTarget, type RelayStatus, type RoutingServices,
 } from "./handoff";
 export { NS } from "./handoff";
 import { computeCooldownExpiry, detectLimitFailure } from "./limit-detector";
-import { evaluateRoute } from "./router-engine";
+import { evaluateRoute, findTierForRequest } from "./router-engine";
+import type { RecoveryScheduler } from "./recovery-scheduler";
 
 type BeforeCreate = PluginHookRequests["agent.create.before"];
 type Turn = PluginHookEvents["agent.turn.after"];
 export interface HookServices extends RoutingServices {
   getSettings(): Promise<RouterSettings>;
+  recovery?: RecoveryScheduler;
+  systemPrompts?: Map<string, string>;
 }
 
 function defaultModel(catalog: Awaited<ReturnType<typeof buildCatalog>>, provider: string) {
@@ -32,7 +35,7 @@ function remember<T>(cache: Map<string, T>, key: string, value: T) {
 }
 
 function hasHandoffLineage(metadata: Record<string, unknown>): boolean {
-  return [metadata[NS + "handoffFrom"], metadata[NS + "relayOriginAgentId"]]
+  return [metadata[NS + "handoffFrom"], metadata[NS + "failbackFrom"], metadata[NS + "relayOriginAgentId"]]
     .some(value => typeof value === "string" && value.length > 0);
 }
 
@@ -52,7 +55,8 @@ function background(operation: () => Promise<unknown>) {
 export function registerHooks(server: Pick<PluginServerContext, "addHook">, services: HookServices) {
   const { getSettings, store, healthProber, usageReader } = services;
   const pending = new Map<string, { prompt: string; expires: number }>();
-  const prompts = new Map<string, string>();
+  const prompts = services.systemPrompts ?? new Map<string, string>();
+  const { recovery } = services;
   const processing = new Set<string>();
   const relaying = new Set<string>();
   let disposed = false;
@@ -76,7 +80,8 @@ export function registerHooks(server: Pick<PluginServerContext, "addHook">, serv
       request: { provider, model, cwd, modeId: config.modeId, thinkingOptionId: config.thinkingOptionId },
       settings, store, healthProber, usageReader, catalog, paseo, cwd,
     });
-    return { decision, fromKey: candidateKey(provider, model) };
+    return { decision, fromKey: candidateKey(provider, model),
+      originalTierId: findTierForRequest(settings.tiers, provider, model, catalog)?.id };
   }
 
   async function before(request: BeforeCreate, paseo: PaseoApi, signal: AbortSignal) {
@@ -113,7 +118,8 @@ export function registerHooks(server: Pick<PluginServerContext, "addHook">, serv
         delete config.featureValues;
       }
       const metadata = { ...(cached ?? request).metadata, [NS + "routedFrom"]: fromKey, [NS + "routedTo"]: toKey,
-        [NS + "visited"]: [fromKey, toKey], [NS + "tierId"]: details.tierId, [NS + "reason"]: details.reason };
+        [NS + "visited"]: [fromKey, toKey], [NS + "tierId"]: result.originalTierId ?? details.tierId,
+        [NS + "reason"]: details.reason };
       background(() => store.recordEvent({ ...details, kind: "preflight_reroute", toKey }));
       return { ...request, config, metadata };
     } catch {
@@ -155,7 +161,7 @@ export function registerHooks(server: Pick<PluginServerContext, "addHook">, serv
           snap.internal || snap.status === "running" || snap.activeTurn ||
           (snap.pendingPermissions?.length ?? 0) > 0) return;
         const meta = { ...agent.metadata, ...snap.metadata };
-        const handoffFrom = meta[NS + "handoffFrom"];
+        const handoffFrom = meta[NS + "handoffFrom"] ?? meta[NS + "failbackFrom"];
         const handoffTo = meta[NS + "handoffTo"];
         const relayParentId = meta[NS + "relayParentId"];
         const originAgentId = meta[NS + "relayOriginAgentId"];
@@ -198,7 +204,9 @@ export function registerHooks(server: Pick<PluginServerContext, "addHook">, serv
       const model = snapshot?.model?.trim() || snapshot?.runtimeInfo?.model?.trim() || routeModel
         || defaultModel(await buildCatalog(paseo, healthProber, { cwd: snapshot?.cwd }), provider);
       if (!model) return;
+      recovery?.cancelPendingFailback(agent.id);
       const cooldown = await store.setCooldown({ provider, model, now, reason: failure.reason,
+        resetKnown: failure.resetAt !== null && failure.resetAt > now,
         detail: redactSecrets(failure.detail), expiresAt: computeCooldownExpiry(failure, settings, now) });
       await store.recordEvent({ kind: "cooldown_recorded", agentId: agent.id, fromKey: cooldown.key,
         reason: failure.reason, toKey: null, replacementAgentId: null, tierId: null });
@@ -239,8 +247,23 @@ export function registerHooks(server: Pick<PluginServerContext, "addHook">, serv
   }
 
   const removers = [
-    server.addHook("agent.create.before", async ({ request }, { paseo, signal }) => before(request, paseo, signal)),
+    server.addHook("agent.create.before", async ({ request }, { paseo, signal }) => {
+      recovery?.attachPaseo(paseo);
+      return before(request, paseo, signal);
+    }),
+    server.addHook("agent.open.before", async ({ request }, { paseo, signal }) => {
+      if (disposed || signal.aborted || request.purpose !== "interactive") return;
+      recovery?.attachPaseo(paseo);
+      const sourceId = request.metadata[NS + "failbackFrom"];
+      if (request.metadata[NS + "pinned"] !== true || typeof sourceId !== "string" || !sourceId) return;
+      const context = await readValidatedFailbackContext(
+        request.metadata[NS + "failbackContextPath"], services.handoffsDir, sourceId,
+      );
+      if (!context || disposed || signal.aborted || request.appendSystemPrompt?.includes(context)) return;
+      return { ...request, appendSystemPrompt: [...(request.appendSystemPrompt ?? []), context] };
+    }),
     server.addHook("agent.create.after", async ({ agent }, { paseo }) => {
+      recovery?.attachPaseo(paseo);
       const metadata = agent.metadata;
       const id = metadata[NS + "pendingId"];
       if (typeof id === "string") {
@@ -251,7 +274,7 @@ export function registerHooks(server: Pick<PluginServerContext, "addHook">, serv
       const fromKey = metadata[NS + "routedFrom"];
       const toKey = metadata[NS + "routedTo"];
       const reason = metadata[NS + "reason"];
-      if (typeof fromKey === "string") {
+      if (typeof fromKey === "string" && !metadata[NS + "failbackFrom"]) {
         background(() => appendNotice(paseo, agent.id, {
           fromKey, toKey: typeof toKey === "string" ? toKey : null, tierName: null,
           at: new Date().toISOString(), replacementAgentId: null,
@@ -261,9 +284,22 @@ export function registerHooks(server: Pick<PluginServerContext, "addHook">, serv
       }
     }),
     server.addHook("agent.turn.after", async (event, { paseo }) => {
-      background(() => afterTurn(event, paseo));
+      recovery?.attachPaseo(paseo);
+      if (event.outcome.kind === "canceled") {
+        recovery?.cancelPendingFailback(event.agent.id);
+        return;
+      }
+      background(async () => {
+        await afterTurn(event, paseo);
+        if (!disposed && recovery?.hasPendingFailback(event.agent.id)) {
+          await recovery.runPendingFailback(event.agent.id, paseo);
+        }
+      });
     }),
-    server.addHook("agent.archive.after", async ({ agent }) => { prompts.delete(agent.id); }),
+    server.addHook("agent.archive.after", async ({ agent }) => {
+      prompts.delete(agent.id);
+      recovery?.cancelPendingFailback(agent.id);
+    }),
   ];
   return () => {
     disposed = true;

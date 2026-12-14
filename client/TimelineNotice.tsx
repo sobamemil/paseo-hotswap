@@ -35,14 +35,15 @@ export function TimelineNotice({ theme, layout, host, item, openScreen }: Notice
   const providers = useCatalog(host.id).data?.providers ?? [];
   const { colors } = theme;
   const { kind, fromKey, toKey, tierName, reason, replacementAgentId } = item.data;
+  const exhausted = kind === "exhausted" || kind === "midflight_exhausted";
   return (
     <View style={{
       backgroundColor: colors.surface1, borderWidth: 1, borderColor: colors.border,
       borderRadius: 12, padding: layout.compact ? 10 : 14, gap: 8,
     }}>
       <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
-        <Icon name={kind === "exhausted" ? "ShieldAlert" : "Shuffle"} size={16}
-          color={kind === "exhausted" ? colors.statusWarning : colors.accent} />
+        <Icon name={exhausted ? "ShieldAlert" : "Shuffle"} size={16}
+          color={exhausted ? colors.statusWarning : colors.accent} />
         <Text style={{ flexShrink: 1, fontWeight: "600", color: colors.foreground }}>
           {t(`timeline.${kind}`)}{tierName ? " · " + tierName : ""}
         </Text>

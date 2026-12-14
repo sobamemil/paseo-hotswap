@@ -92,6 +92,7 @@ function OptionWithHelp({
 const switchingSwitches = [
   ["preflightEnabled", "preflightHint"],
   ["midflightFailoverEnabled", "midflightHint"],
+  ["autoFailbackEnabled", "autoFailbackHint"],
 ] as const;
 const reliabilitySwitches = [
   ["overloadTriggersFailover", "overloadTriggersFailoverHint"],

@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtemp, readFile, readdir, rm, stat, utimes, writeFile } from "node:fs/promises";
+import { chmod, mkdtemp, readFile, readdir, rm, stat, symlink, utimes, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
@@ -14,7 +14,7 @@ import { RouterSettingsSchema } from "../shared/settings";
 import type { CatalogProvider } from "../shared/types";
 import { buildCatalog } from "./catalog";
 import { createCooldownStore } from "./cooldown-store";
-import { appendNotice, INLINE_CONTEXT_BUDGET, NS, pruneHandoffs, redactSecrets } from "./handoff";
+import { appendNotice, INLINE_CONTEXT_BUDGET, NS, pruneHandoffs, redactSecrets, writeFailbackContextFile } from "./handoff";
 import { registerHooks, type HookServices } from "./hooks";
 
 // Only expose the SDK surfaces used by the hooks. Unexpected API calls fail the test.
@@ -27,7 +27,7 @@ async function eventually(predicate: () => boolean) {
   assert.fail("Timed out waiting for background hook");
 }
 
-async function fixture(t: TestContext, options: { failFirstCreate?: boolean } = {}) {
+async function fixture(t: TestContext, options: { failFirstCreate?: boolean; recovery?: HookServices["recovery"] } = {}) {
   const dir = await mkdtemp(join(process.cwd(), ".router-hooks-test-"));
   const store = createCooldownStore({ stateDir: dir });
   const settings = RouterSettingsSchema.parse({
@@ -82,6 +82,7 @@ async function fixture(t: TestContext, options: { failFirstCreate?: boolean } = 
     { id: "beta", label: "B", status: "available", modes: [], models: [] },
   ];
   const services: HookServices = {
+    recovery: options.recovery,
     getSettings: async () => settings, store, handoffsDir: join(dir, "handoffs"),
     usageReader: {
       assess: async () => ({ exhausted: false, remainingPct: 80, resetsAt: null, detail: "" }),
@@ -127,7 +128,7 @@ test("catalog merges live and configured models without leaking provider configu
 test("preflight preserves metadata, drops incompatible options, ignores pinned/internal requests", async t => {
   const { invoke, handlers, cool, dir, notices, store, agent, settings } = await fixture(t);
   assert.equal(NS, "hotswap.");
-  assert.deepEqual([...handlers.keys()].sort(), ["agent.archive.after", "agent.create.after", "agent.create.before", "agent.turn.after"]);
+  assert.deepEqual([...handlers.keys()].sort(), ["agent.archive.after", "agent.create.after", "agent.create.before", "agent.open.before", "agent.turn.after"]);
   await cool();
   const request = { config: { provider: "alpha", cwd: dir, systemPrompt: "Keep it short.",
     providerOptions: { option: true }, featureValues: { flag: true } }, workspaceId: "ws", metadata: { sample: 12 } };
@@ -295,15 +296,16 @@ for (const prop of ["parentAgentId", "background"] as const) {
 }
 
 test("hop limit and previously visited models prevent ping-pong", async t => {
-  const { agent, settings, turn, created, store } = await fixture(t);
+  const { agent, settings, turn, created, store, notices } = await fixture(t);
   agent.metadata[NS + "hops"] = settings.maxFailoverHops;
   await turn();
-  await eventually(() => store.listHistory().some(e => e.kind === "midflight_skipped"));
+  await eventually(() => store.listHistory().some(e => e.kind === "midflight_exhausted"));
   agent.metadata[NS + "hops"] = 0;
   agent.metadata[NS + "visited"] = ["beta::m2"];
   await turn("t2");
   await eventually(() => store.hasHandledTurn(JSON.stringify([agent.id, "t2"])));
-  assert.equal(store.listHistory().filter(e => e.kind === "midflight_skipped").length, 2);
+  assert.equal(store.listHistory().filter(e => e.kind === "midflight_exhausted").length, 2);
+  assert.deepEqual(notices, [TIMELINE_NOTICE_KIND, TIMELINE_NOTICE_KIND]);
   assert.equal(created.length, 0);
 });
 
@@ -1195,4 +1197,120 @@ test("relay-back: reads inherited route model and omits refresh for ordinary tur
   await disabled.fireTurn("worker-b");
   await delay(50);
   assert.equal(disabled.refreshes.get("worker-b"), undefined);
+});
+
+test("handoff is deduplicated only for the same route, turn and active replacement", async t => {
+  const { agent, snapshot, store, created, turn, paseo } = await fixture(t);
+  const fail = async (turnId: string) => {
+    await turn(turnId);
+    await eventually(() => store.hasHandledTurn(JSON.stringify([agent.id, turnId])));
+  };
+  snapshot.lastUserMessageAt = "2026-01-01T12:00:00.000Z";
+  await fail("first");
+  await fail("repeated");
+  assert.equal(created.length, 1);
+  snapshot.lastUserMessageAt = "2026-01-01T12:02:00.000Z";
+  await fail("new-message");
+  assert.equal(created.length, 2);
+  store.recordHandoffTarget(agent.id, "replacement", {
+    lastUserMessageAt: snapshot.lastUserMessageAt, fromKey: "alpha::other",
+  });
+  await fail("changed-route");
+  assert.equal(created.length, 3);
+  const sourceHandle = paseo.agents.ref(agent.id);
+  paseo.agents.ref = id => id === "replacement" ? mock<PaseoAgentHandle>({
+    refresh: async () => ({ agent: { ...snapshot, archivedAt: new Date().toISOString() }, project: null }),
+  }) : sourceHandle;
+  await fail("archived");
+  assert.equal(created.length, 4);
+});
+
+test("replacement refresh errors or a non-archived closed replacement prevent duplicate handoff", async t => {
+  const { agent, store, created, turn, paseo, snapshot } = await fixture(t);
+  const sourceHandle = paseo.agents.ref(agent.id);
+  store.recordHandoffTarget(agent.id, "previous", { lastUserMessageAt: null, fromKey: "alpha::m1" });
+  for (const scenario of ["error", "closed", "missing"]) {
+    paseo.agents.ref = id => id === "previous" ? mock<PaseoAgentHandle>({
+      refresh: async () => {
+        if (scenario === "error") throw new Error("RPC timeout");
+        return scenario === "missing" ? null : { agent: { ...snapshot, status: "closed" }, project: null };
+      },
+    }) : sourceHandle;
+    await turn(scenario);
+    await eventually(() => store.hasHandledTurn(JSON.stringify([agent.id, scenario])));
+    assert.equal(created.length, scenario === "missing" ? 1 : 0, scenario);
+  }
+});
+
+test("turn hook distinguishes provider reset instants from guessed windows", async t => {
+  const { settings, agent, store, invoke, turn } = await fixture(t);
+  settings.midflightFailoverEnabled = false;
+  const reset = new Date(Date.now() + 60_000).toISOString();
+  await invoke("agent.turn.after", { agent, turnId: "known",
+    outcome: { kind: "failed", error: { message: "HTTP 429 resets at " + reset } } });
+  await eventually(() => store.hasHandledTurn(JSON.stringify([agent.id, "known"])));
+  assert.equal(store.listActive()[0].resetKnown, true);
+  assert.equal(store.listActive()[0].expiresAt, reset);
+  await turn();
+  await eventually(() => store.hasHandledTurn(JSON.stringify([agent.id, "t1"])));
+  assert.equal(store.listActive()[0].resetKnown, false);
+});
+
+test("interactive failback appends one validated private context, never ordinary history or other files", async t => {
+  const { invoke, dir, services, agent } = await fixture(t);
+  const { contextPath } = await writeFailbackContextFile(agent.id,
+    [{ type: "user_message", text: "continue diagram" }], services.handoffsDir);
+  const open = (path: string, sourceId = agent.id, history = false, append = ["existing"]) =>
+    invoke("agent.open.before", { request: {
+      agentId: "replacement", workspaceId: null, provider: "beta", cwd: dir, reason: "resume",
+      purpose: history ? "history" : "interactive", title: null, background: false, labels: {},
+      metadata: { [NS + "pinned"]: true, [NS + "failbackFrom"]: sourceId, [NS + "failbackContextPath"]: path },
+      appendSystemPrompt: append, tools: [], env: {}, mcpServers: {},
+    } });
+  const result = await open(contextPath);
+  assert(result && result.appendSystemPrompt);
+  assert.equal(result.appendSystemPrompt.length, 2);
+  assert.equal(result.appendSystemPrompt[0], "existing");
+  assert.match(result.appendSystemPrompt[1], /continue diagram/);
+  assert.equal(await open(contextPath, agent.id, false, result.appendSystemPrompt), undefined);
+  assert.equal(await open(contextPath, agent.id, true), undefined);
+  assert.equal(await open(contextPath, "unrelated"), undefined);
+  const outside = join(dir, agent.id + "-failback-1-0123abcd.md");
+  await writeFile(outside, "outside", { mode: 0o600 });
+  assert.equal(await open(outside), undefined);
+  const link = join(dir, "handoffs", agent.id + "-failback-2-0123abcd.md");
+  await symlink(outside, link);
+  assert.equal(await open(link), undefined);
+  await chmod(contextPath, 0o644);
+  assert.equal(await open(contextPath), undefined);
+});
+
+test("turn completion drains queued recovery and cancellation clears it without acting", async t => {
+  let pending = true;
+  const drained: string[] = [];
+  const recovery = mock<NonNullable<HookServices["recovery"]>>({
+    attachPaseo() {},
+    hasPendingFailback: () => pending,
+    cancelPendingFailback() { pending = false; },
+    async runPendingFailback(id) { drained.push(id); pending = false; return true; },
+  });
+  const { agent, invoke } = await fixture(t, { recovery });
+  await invoke("agent.turn.after", { agent, turnId: "complete", outcome: { kind: "completed" } });
+  await eventually(() => drained.length === 1);
+  pending = true;
+  await invoke("agent.turn.after", { agent, turnId: "cancel", outcome: { kind: "canceled", reason: "user" } });
+  assert.equal(pending, false);
+  assert.deepEqual(drained, [agent.id]);
+});
+
+test("cross-tier handoff preserves the source group for recovery", async t => {
+  const { settings, created, store, agent, turn } = await fixture(t);
+  const tier = settings.tiers[0];
+  settings.tiers.push({ ...tier, id: "backup", name: "Backup", candidates: tier.candidates.splice(1) });
+  tier.onAllExhausted = "fallback_tier";
+  tier.fallbackTierId = "backup";
+  await turn();
+  await eventually(() => store.hasHandledTurn(JSON.stringify([agent.id, "t1"])));
+  assert.equal(created[0].config.provider, "beta/m2");
+  assert.equal(created[0].metadata?.[NS + "tierId"], tier.id);
 });

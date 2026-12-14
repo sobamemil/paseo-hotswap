@@ -71,7 +71,7 @@ test("a persisted alias cooldown skips remote checks for that candidate", async 
   const decision = await evaluateRoute({
     ...ctx,
     store: { isCoolingDown: (provider, model) => model === "alias" ? {
-      provider, model, key: "one::alias", detail: "Paused", reason: "manual",
+      provider, model, key: "one::alias", detail: "Paused", reason: "manual", resetKnown: false,
       createdAt: "2026-10-02T01:00:00Z", expiresAt: "2026-10-02T03:00:00Z",
     } : null },
     healthProber: { check: async (_paseo, provider) => {
@@ -264,38 +264,32 @@ test("usage requires an exact or delimited provider and does not leak across ali
   }
 });
 
-test("permission ceilings apply to overrides, equivalent modes and ordered fallbacks", () => {
+test("catalog tiers beat mode names and explicit overrides never escalate read-only sources", () => {
   const clone = structuredClone(catalog);
-  const modes = [
-    { id: "audit", label: "Audit", permissionTier: "safe" },
-    { id: "build", label: "Build" },
-    { id: "write", label: "Write", permissionTier: "moderate" },
-    { id: "auto", label: "Auto", permissionTier: "dangerous", isUnattended: false },
-    { id: "batch", label: "Batch", permissionTier: "dangerous", isUnattended: true },
+  clone[1].id = "antigravity";
+  clone[1].modes = [
+    { id: "default", label: "Default", permissionTier: "safe" },
+    { id: "accept-edits", label: "Write", permissionTier: "moderate" },
+    { id: "full-access", label: "Full", permissionTier: "dangerous" },
+    { id: "worker", label: "Worker", isUnattended: true },
   ];
-  clone[0].modes = modes;
-  clone[1].modes = [...modes].reverse();
-  const select = (from: string, to: string) => resolveTargetMode(
-    { ...source, modeId: from }, { ...alternative, modeId: to }, clone);
-  assert.equal(select("audit", "batch"), "audit");
-  assert.equal(select("build", "batch"), "build");
-  assert.equal(select("write", "auto"), "write");
-  assert.equal(select("auto", "batch"), "auto");
-  assert.equal(select("auto", "build"), "build");
-  assert.equal(select("batch", "batch"), "batch");
-  clone[0].modes = [...modes, { id: "worker", label: "Interactive", permissionTier: "moderate", isUnattended: false }];
-  assert.equal(select("worker", "auto"), "write");
-  assert.equal(select("worker", "batch"), "write");
-  assert.equal(resolveTargetMode({ ...source, modeId: "build" }, alternative, catalog), "reviewer");
-  for (const id of ["accept-edits", "default", "code"]) assert.equal(select(id, "batch"), "write");
-  clone[1].modes = [modes[4], modes[0]];
-  assert.equal(select("auto", "batch"), "audit");
+  const select = (from: string, to?: string) => resolveTargetMode(
+    { ...source, modeId: from }, { ...alternative, provider: "antigravity", modeId: to }, clone);
+  assert.equal(select("build"), "accept-edits");
+  assert.equal(select("build", "missing"), "accept-edits");
+  for (const mode of ["full-access", "worker"]) {
+    assert.equal(select("build", mode), mode);
+    for (const readOnly of ["plan", "reviewer", "safe", "audit"]) {
+      assert.equal(select(readOnly, mode), "default");
+    }
+  }
+  clone[1].modes = [{ id: "reviewer", label: "Unsafe", permissionTier: "moderate" },
+    { id: "plan", label: "Unattended", permissionTier: "safe", isUnattended: true }];
+  assert.equal(select("plan", "reviewer"), undefined);
   clone[1].modes = [];
   assert.equal(select("plan", "reviewer"), undefined);
-  assert.equal(select("build", "full-access"), undefined);
-  assert.equal(select("default", "worker"), undefined);
-  assert.equal(select("build", "auto"), undefined);
-  assert.equal(select("code", "build"), "build");
+  assert.equal(select("build", "full-access"), "full-access");
+  assert.equal(select("default", "worker"), "worker");
 });
 
 test("a provider with only higher permissions cannot be selected by implicit default", async () => {

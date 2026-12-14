@@ -22,7 +22,7 @@ export interface RouteDecision {
   reason: string;
   checked: CandidateHealth[];
 }
-interface RouteContext {
+export interface RouteContext {
   settings: RouterSettings;
   catalog: readonly CatalogProvider[];
   store: Pick<CooldownStore, "isCoolingDown">;
@@ -56,20 +56,54 @@ const unattendedId = /^(full-access|worker|allowall)$/i;
 const interactiveId = /^(build|accept-edits|default|code)$/i;
 const safeTier = /^(safe|planning|read[-_ ]?only)$/i;
 
-function isReadOnlyMode(id: string | undefined, provider?: CatalogProvider) {
+export function isReadOnlyMode(id: string | undefined, provider?: CatalogProvider): boolean {
   const source = provider?.modes.find(mode => mode.id === id);
   return safeId.test(id ?? "") || safeTier.test(source?.permissionTier ?? "");
 }
 
-// Unknown target permissions cannot be assumed safe. Treat contradictory
-// target metadata conservatively, while never promoting the source.
+// Evaluate explicit catalog metadata before falling back to ID regex heuristics,
+// while never escalating a read-only source above rank 0.
 function modeRank(id: string, mode?: CatalogMode): number | undefined {
-  if (mode?.isUnattended || unattendedId.test(id)) return 3;
-  if (mode?.permissionTier === "dangerous") return 2;
-  if (mode?.permissionTier === "moderate" || interactiveId.test(id)) return 1;
-  if (safeId.test(id) || safeTier.test(mode?.permissionTier ?? "")) return 0;
-  if (id.toLowerCase() === "auto") return 2;
+  if (mode?.isUnattended) {
+    return 3;
+  }
+  if (mode?.permissionTier === "dangerous") {
+    return 2;
+  }
+  if (mode?.permissionTier === "moderate") {
+    return 1;
+  }
+  if (mode?.permissionTier && safeTier.test(mode.permissionTier)) {
+    return 0;
+  }
+  if (mode?.permissionTier !== undefined) {
+    return undefined;
+  }
+  if (unattendedId.test(id)) {
+    return 3;
+  }
+  if (interactiveId.test(id)) {
+    return 1;
+  }
+  if (safeId.test(id)) {
+    return 0;
+  }
+  if (id.toLowerCase() === "auto") {
+    return 2;
+  }
   return undefined;
+}
+
+function resolveModeLimit(from: string, readOnly: boolean, source?: CatalogMode): number {
+  if (readOnly) {
+    return 0;
+  }
+  const interactive = from.toLowerCase() === "build" ||
+    (source?.permissionTier === "moderate" && !source.isUnattended);
+  if (interactive) {
+    return 1;
+  }
+  return modeRank(from, source) ?? 1;
 }
 
 export function resolveTargetMode(
@@ -80,22 +114,31 @@ export function resolveTargetMode(
   const source = origin?.modes.find(mode => mode.id === from);
   const modes = providerInfo(catalog, candidate.provider)?.modes ?? [];
   const readOnly = isReadOnlyMode(from, origin);
-  const interactive = from.toLowerCase() === "build" ||
-    (source?.permissionTier === "moderate" && !source.isUnattended);
-  const limit = readOnly ? 0 : interactive ? 1 : modeRank(from, source) ?? 1;
-  const allowed = (id: string, mode?: CatalogMode) => {
-    const rank = modeRank(id, mode);
-    return rank !== undefined && rank <= limit && !(rank === 3 && source?.isUnattended === false);
-  };
-  if (!modes.length) {
-    return !readOnly && candidate.modeId && allowed(candidate.modeId) ? candidate.modeId : undefined;
+  if (!readOnly && candidate.modeId) {
+    if (!modes.length || modes.some(mode => mode.id === candidate.modeId)) {
+      return candidate.modeId;
+    }
   }
-  const compatible = modes.filter(mode => allowed(mode.id, mode));
-  const preferred = compatible.find(m => m.id === candidate.modeId) ?? compatible.find(m => m.id === from);
-  if (preferred) return preferred.id;
+  if (!modes.length) {
+    return undefined;
+  }
+  const limit = resolveModeLimit(from, readOnly, source);
+  const compatible = modes.filter(mode => {
+    const rank = modeRank(mode.id, mode);
+    return rank !== undefined && rank <= limit && !(rank === 3 && source?.isUnattended === false);
+  });
+  if (readOnly && candidate.modeId) {
+    const configured = compatible.find(mode => mode.id === candidate.modeId);
+    if (configured) {
+      return configured.id;
+    }
+  }
   for (let rank = limit; rank >= 0; rank--) {
-    const fallback = compatible.find(mode => modeRank(mode.id, mode) === rank);
-    if (fallback) return fallback.id;
+    const atRank = compatible.filter(mode => modeRank(mode.id, mode) === rank);
+    const matched = atRank.find(mode => mode.id === from) ?? atRank[0];
+    if (matched) {
+      return matched.id;
+    }
   }
   return undefined;
 }
@@ -113,7 +156,11 @@ export function resolveTargetThinking(
   return has("high") ? "high" : options.find(option => option.isDefault)?.id;
 }
 
-async function assess(ctx: RouteContext, candidate: RouteCandidate): Promise<CandidateHealth> {
+export async function assessCandidateHealth(ctx: RouteContext, candidate: RouteCandidate): Promise<CandidateHealth> {
+  return assess(ctx, candidate, true);
+}
+
+async function assess(ctx: RouteContext, candidate: RouteCandidate, requireHealthy = false): Promise<CandidateHealth> {
   const { provider, model } = candidate;
   const { settings, catalog, store, paseo, usageReader, healthProber, cwd, forceRefresh } = ctx;
   const base = { key: candidateKey(provider, model), provider, model, cooldownExpiresAt: null, remainingPct: null };
@@ -139,6 +186,11 @@ async function assess(ctx: RouteContext, candidate: RouteCandidate): Promise<Can
   const usageWindows = usage?.usageWindows;
   if (usage?.exhausted) return { ...base, status: "usage_exhausted", detail: usage.detail, remainingPct,
     ...(usageWindows ? { usageWindows } : {}), cooldownExpiresAt: usage.resetsAt };
+  // A passive preflight may fail open. Automatic recovery needs a positive health signal.
+  if (requireHealthy && (!probe?.healthy || probe.detail === "Availability unknown" ||
+    (settings.usePaseoUsageApi && (!usage || usage.unverified)))) {
+    return { ...base, status: "provider_unavailable", detail: "Health unknown", remainingPct };
+  }
   return { ...base, status: probe?.status ?? "healthy", detail: probe?.detail ?? "Health unknown", remainingPct,
     ...(usageWindows ? { usageWindows } : {}) };
 }

@@ -10,6 +10,7 @@ import { createCooldownStore } from "./server/cooldown-store";
 import { pruneHandoffs, redactSecrets } from "./server/handoff";
 import { createHealthProber } from "./server/health-probe";
 import { registerHooks } from "./server/hooks";
+import { createRecoveryScheduler } from "./server/recovery-scheduler";
 import { evaluateAllTiersHealth, evaluateRoute } from "./server/router-engine";
 import { suggestStarterTiers } from "./server/tier-suggester";
 import { createUsageReader } from "./server/usage-reader";
@@ -28,22 +29,32 @@ export default function contribute(server: PluginServerContext) {
     if (state.status !== "ready") throw new Error("Invalid HotSwap settings");
     return state.values;
   }
-  const unregister = registerHooks(server, { ...services, getSettings, notifications: server.notifications });
+  const hookServices = { ...services, getSettings, notifications: server.notifications,
+    systemPrompts: new Map<string, string>() };
+  const recovery = createRecoveryScheduler(hookServices);
+  void loaded.then(() => recovery.sync()).catch(() => undefined);
+  const unregister = registerHooks(server, { ...hookServices, recovery });
   const listeners = new Set<() => void>();
   const unsubscribe = preferences.subscribe(() => {
     healthProber.invalidate();
     usageReader.invalidate();
+    recovery.sync();
   });
 
-  server.handle(getCatalogRpc, async ({ refresh }, { paseo }) => ({
-    providers: await buildCatalog(paseo, healthProber, { forceRefresh: refresh }),
-    fetchedAt: new Date().toISOString(),
-  }));
+  server.handle(getCatalogRpc, async ({ refresh }, { paseo }) => {
+    recovery.attachPaseo(paseo);
+    return {
+      providers: await buildCatalog(paseo, healthProber, { forceRefresh: refresh }),
+      fetchedAt: new Date().toISOString(),
+    };
+  });
   server.handle(suggestTiersRpc, async ({ refresh, preset }, { paseo }) => {
+    recovery.attachPaseo(paseo);
     const providers = await buildCatalog(paseo, healthProber, { forceRefresh: refresh });
     return suggestStarterTiers(providers, preset ?? "tier");
   });
   server.handle(getStateRpc, async ({ refreshHealth }, { paseo }) => {
+    recovery.attachPaseo(paseo);
     const settings = await getSettings();
     const catalog = await buildCatalog(paseo, healthProber, { forceRefresh: refreshHealth });
     const tierHealth = await evaluateAllTiersHealth({
@@ -57,6 +68,7 @@ export default function contribute(server: PluginServerContext) {
   server.handle(clearCooldownRpc, async ({ key }) => {
     await loaded;
     const cleared = await store.clearCooldown(key);
+    recovery.clearReset(key);
     if (cleared) await store.recordEvent({
       kind: "cooldown_cleared", fromKey: key, toKey: null, agentId: null, replacementAgentId: null,
       tierId: null, reason: "Manual reset",
@@ -66,6 +78,7 @@ export default function contribute(server: PluginServerContext) {
   server.handle(clearAllCooldownsRpc, async () => {
     await loaded;
     const clearedCount = await store.clearAllCooldowns();
+    recovery.clearAllResets();
     if (clearedCount) await store.recordEvent({
       kind: "cooldown_cleared", fromKey: null, toKey: null, agentId: null, replacementAgentId: null,
       tierId: null, reason: "Cleared all cooldowns",
@@ -84,6 +97,7 @@ export default function contribute(server: PluginServerContext) {
     return { key, expiresAt };
   });
   server.handle(testRouteRpc, async (request, { paseo }) => {
+    recovery.attachPaseo(paseo);
     const settings = await getSettings();
     const catalog = await buildCatalog(paseo, healthProber);
     const decision = await evaluateRoute({ ...services, settings, paseo, catalog, request });
@@ -116,6 +130,7 @@ export default function contribute(server: PluginServerContext) {
   void pruneHandoffs().catch(() => undefined);
   return async () => {
     clearInterval(timer);
+    recovery.dispose();
     unregister();
     for (const disconnect of listeners) disconnect();
     await unsubscribe();

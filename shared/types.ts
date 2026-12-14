@@ -59,6 +59,7 @@ export const CooldownEntrySchema = z.object({
   detail: z.string().default(""),
   createdAt: z.string(),
   expiresAt: z.string(),
+  resetKnown: z.boolean().default(false),
 });
 
 export type CooldownEntry = z.infer<typeof CooldownEntrySchema>;
@@ -69,8 +70,11 @@ export const RoutingEventKindSchema = z.enum([
   "cooldown_recorded",
   "midflight_handoff",
   "midflight_skipped",
+  "midflight_exhausted",
   "handoff_relayed",
   "cooldown_cleared",
+  "quota_recovered",
+  "priority_failback",
 ]);
 
 export type RoutingEventKind = z.infer<typeof RoutingEventKindSchema>;
@@ -186,7 +190,7 @@ export const TestRouteResultSchema = z.object({
 export type TestRouteResult = z.infer<typeof TestRouteResultSchema>;
 
 export const TimelineNoticeDataSchema = z.object({
-  kind: z.enum(["preflight_reroute", "midflight_handoff", "exhausted"]),
+  kind: z.enum(["preflight_reroute", "midflight_handoff", "midflight_exhausted", "priority_failback", "quota_recovered", "exhausted"]),
   fromKey: z.string(),
   toKey: z.string().nullable(),
   tierName: z.string().nullable(),

@@ -2,13 +2,14 @@ import { defineSettings } from "@getpaseo/plugin";
 import { z } from "zod";
 import { ModelTierSchema, type ModelTier } from "./types";
 
-/** Start clean with no hardcoded personal models; users auto-detect or add their own tiers. */
+/** Start clean with no hardcoded personal models. Users auto-detect or add their own tiers. */
 export const DEFAULT_TIERS: ModelTier[] = [];
 
 export const RouterSettingsSchema = z.object({
   enabled: z.boolean().default(true),
   preflightEnabled: z.boolean().default(true),
   midflightFailoverEnabled: z.boolean().default(true),
+  autoFailbackEnabled: z.boolean().default(true),
   failoverSubagents: z.boolean().default(false),
   relaySubagentResultToParent: z.boolean().default(true),
   failoverBackgroundAgents: z.boolean().default(false),

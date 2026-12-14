@@ -182,3 +182,25 @@ test("relayed origin IDs persist, deduplicate, evict oldest at 500, and load leg
   assert.equal(reloaded.hasRelayedOrigin("origin-501"), true);
   assert.equal(JSON.parse(await readFile(file, "utf8")).relayedOriginIds.length, 500);
 });
+
+test("known resets persist and guessed expiries stay unscheduled", async t => {
+  const { stateDir, store } = await fixture(t);
+  await store.setCooldown({ ...cooldown("known"), resetKnown: true });
+  await store.setCooldown(cooldown("guess"));
+  const copy = createCooldownStore({ stateDir });
+  await copy.load();
+  assert.equal(copy.isCoolingDown("one", "known", now)?.resetKnown, true);
+  assert.equal(copy.isCoolingDown("one", "guess", now)?.resetKnown, false);
+});
+
+test("handoff identity is a defensive snapshot of the route and user turn", async t => {
+  const { store } = await fixture(t);
+  const context = { lastUserMessageAt: now.toISOString(), fromKey: "one::original" };
+  store.recordHandoffTarget("source", "next", context);
+  const row = store.getHandoffRecord("source");
+  assert(row);
+  row.fromKey = "other";
+  assert.deepEqual(store.getHandoffRecord("source"), { ...context, replacementAgentId: "next" });
+  store.recordHandoffTarget("source", "newer");
+  assert.equal(store.getHandoffTarget("source"), "newer");
+});

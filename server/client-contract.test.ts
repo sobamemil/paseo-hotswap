@@ -97,3 +97,20 @@ test("relay-back UI labels have EN/KO parity and use plain punctuation", async (
     }
   }
 });
+
+test("settings expose automatic failback with both timeline and history translations", async () => {
+  const settings = (await screen("SettingsScreen")).getText();
+  assert.match(settings, /\["autoFailbackEnabled", "autoFailbackHint"\]/);
+  const locales = await readFile(join(process.cwd(), "client", "i18n.ts"), "utf8");
+  const [en, ko] = locales.split("    ko: {");
+  for (const locale of [en, ko]) {
+    assert.match(locale, /autoFailbackEnabled: ".+"/);
+    assert.match(locale, /autoFailbackHint: ".+"/);
+    for (const group of ["timeline", "event"]) {
+      const section = locale.split("      " + group + ": {")[1].split("      },")[0];
+      for (const key of ["quota_recovered", "priority_failback", "midflight_exhausted"]) {
+        assert.match(section, new RegExp(key + ': ".+"'));
+      }
+    }
+  }
+});
