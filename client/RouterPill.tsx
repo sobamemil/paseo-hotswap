@@ -1,15 +1,15 @@
 import { useEffect, useState } from "react";
-import { Text, View } from "react-native";
+import { Pressable, Text, View } from "react-native";
 import {
   useAgent, useRpc, useSubscription, useTranslation,
   type PluginComposerPillItemProps, type PluginComposerPillPopoverProps,
 } from "@getpaseo/plugin/client";
-import { ComposerPill, ProviderIcon, SettingsAction } from "@getpaseo/plugin/client/ui";
-import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { changesSubscription, getCatalogRpc, getStateRpc } from "../shared/rpc";
+import { ComposerPill, Icon, ProviderIcon, useToast } from "@getpaseo/plugin/client/ui";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { changesSubscription, clearCooldownRpc, getCatalogRpc, getStateRpc } from "../shared/rpc";
 import { METADATA_NS, PLUGIN_ID } from "../shared/constants";
 import { candidateKey, canonicalModelKey, resolveFriendlyDisplay, resolveFriendlyKey } from "../shared/types";
-import { messages } from "./i18n";
+import { formatCountdown, messages } from "./i18n";
 
 // Isolate cache entries for different hosts sharing one client.
 export function routerKey(hostId: string) {
@@ -50,44 +50,126 @@ export function useCatalog(hostId: string) {
   });
 }
 
-function useRoutingInfo(agentId: string, hostId: string) {
+function useRoutingInfo(agentId: string, hostId: string, dashboard = false) {
   const provider = useAgent(agentId, agent => agent.provider);
   const model = useAgent(agentId, agent => agent.model);
   const source = useAgent(agentId, agent => agent.metadata[METADATA_NS + "routedFrom"]);
-  const { cooldowns } = useRouterState(hostId);
+  const { cooldowns, now } = useRouterState(hostId, dashboard);
   const providers = useCatalog(hostId).data?.providers ?? [];
   const routed = Boolean(source);
   const currentKey = provider && model ? candidateKey(provider, model) : "";
   const currentCanonical = provider && model ? canonicalModelKey(providers, provider, model) : "";
-  const isCurrentModelCooling = Boolean(
-    provider && model && cooldowns.some(entry =>
+  const currentCooldown = provider && model
+    ? cooldowns.find(entry =>
       candidateKey(entry.provider, entry.model) === currentKey ||
       canonicalModelKey(providers, entry.provider, entry.model) === currentCanonical
-    ),
-  );
-  return { provider, model, source, providers, routed, isCurrentModelCooling, count: cooldowns.length };
+    )
+    : undefined;
+  return {
+    provider,
+    model,
+    source,
+    providers,
+    routed,
+    currentCooldown,
+    isCurrentModelCooling: Boolean(currentCooldown),
+    count: cooldowns.length,
+    now,
+  };
 }
 
 function RouterPopover({ agentId, host, theme, layout, close, openScreen }: PluginComposerPillPopoverProps) {
-  const { provider, model, source, providers, routed, isCurrentModelCooling, count } = useRoutingInfo(agentId, host.id);
-  const { t } = useTranslation(messages);
+  const { provider, model, source, providers, routed, currentCooldown, count, now } = useRoutingInfo(agentId, host.id, true);
+  const { t, locale } = useTranslation(messages);
   const { colors } = theme;
+  const cache = useQueryClient();
+  const toast = useToast();
+  const clearOne = useRpc(clearCooldownRpc);
+  const resume = useMutation({
+    mutationFn: (key: string) => clearOne({ key }),
+    onSuccess: ({ cleared }) => {
+      toast.show(t("cooldown.cleared", { count: Number(cleared) }), { variant: "success" });
+      void cache.invalidateQueries({ queryKey: [...routerKey(host.id), "state"] });
+      close();
+    },
+    onError: () => toast.error(t("cooldown.clearError")),
+  });
+
   const from = typeof source === "string" ? resolveFriendlyKey(providers, source) : "";
   const current = provider && model ? resolveFriendlyDisplay(providers, provider, model).combined : provider ?? model;
+  const countdown = currentCooldown ? formatCountdown(currentCooldown.expiresAt, now, locale) : "";
+  const badgeText = routed
+    ? t("pill.switchedAuto")
+    : currentCooldown
+      ? t(currentCooldown.reason === "manual" ? "cooldown.inlinePaused" : "cooldown.retryIn", { time: countdown })
+      : "";
+  const badgeColor = routed ? colors.statusSuccess : colors.statusWarning;
+  const metaText = currentCooldown
+    ? [
+      t(`reason.${currentCooldown.reason}`),
+      count > 1 ? t("pill.otherWaiting", { other: count - 1 }) : "",
+    ].filter(Boolean).join(" · ")
+    : count > 0
+      ? t("cooldown.count", { count })
+      : "";
+
   return (
-    <View style={{ padding: layout.compact ? 12 : 16, gap: 8, maxWidth: 360 }}>
-      <Text style={{ color: colors.foreground, fontWeight: "600" }}>
-        {routed ? t("pill.routed") : isCurrentModelCooling ? t("pill.modelCooling") : t("pill.title")}
-      </Text>
-      {!!current && (
-        <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
-          {!!provider && <ProviderIcon color={colors.foreground} provider={provider} size={15} />}
-          <Text style={{ flexShrink: 1, color: colors.foreground }}>{from ? from + " → " : ""}{current}</Text>
-        </View>
-      )}
-      <Text style={{ color: colors.foregroundMuted }}>{t("cooldown.count", { count })}</Text>
-      <SettingsAction label={t("pill.model")} actionLabel={t("screen.status")}
-        onPress={() => { close(); openScreen({ screenId: "status" }); }} />
+    <View style={{ padding: layout.compact ? 14 : 16, gap: 12, width: layout.compact ? "100%" : 340 }}>
+      <View style={{
+        backgroundColor: colors.surface1, borderRadius: 12, borderWidth: 1,
+        borderColor: colors.border, padding: 12, gap: 8,
+      }}>
+        {!!badgeText && (
+          <View style={{
+            alignSelf: "flex-start", borderRadius: 999, paddingHorizontal: 9, paddingVertical: 4,
+            backgroundColor: colors.surface2, flexDirection: "row", alignItems: "center", gap: 6,
+          }}>
+            <View style={{ width: 6, height: 6, borderRadius: 3, backgroundColor: badgeColor }} />
+            <Text style={{ fontSize: 12, fontWeight: "600", color: badgeColor }}>{badgeText}</Text>
+          </View>
+        )}
+        {!!current && (
+          <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+            {!!provider && <ProviderIcon color={colors.foreground} provider={provider} size={17} />}
+            <Text style={{ flexShrink: 1, fontWeight: "600", fontSize: 14, color: colors.foreground }}>
+              {routed && from ? `${from} → ${current}` : current}
+            </Text>
+          </View>
+        )}
+        {!!metaText && (
+          <Text style={{ fontSize: 12, color: colors.foregroundMuted }}>{metaText}</Text>
+        )}
+      </View>
+
+      <View style={{ flexDirection: "row", gap: 8 }}>
+        {currentCooldown && (
+          <Pressable accessibilityRole="button" accessibilityLabel={t("cooldown.clear")}
+            disabled={resume.isPending} onPress={() => resume.mutate(currentCooldown.key)}
+            style={({ pressed }) => ({
+              flex: 1, minHeight: 38, borderRadius: 10, borderWidth: 1,
+              borderColor: colors.border, backgroundColor: colors.surface1,
+              flexDirection: "row", alignItems: "center", justifyContent: "center",
+              gap: 6, paddingHorizontal: 12, opacity: resume.isPending ? 0.45 : pressed ? 0.72 : 1,
+            })}>
+            <Icon name="RotateCcw" size={14} color={colors.foreground} />
+            <Text style={{ fontSize: 13, fontWeight: "600", color: colors.foreground }}>
+              {t("cooldown.clear")}
+            </Text>
+          </Pressable>
+        )}
+        <Pressable accessibilityRole="button" accessibilityLabel={t("pill.openDashboard")}
+          onPress={() => { close(); openScreen({ screenId: "status" }); }}
+          style={({ pressed }) => ({
+            flex: 1, minHeight: 38, borderRadius: 10, backgroundColor: colors.accent,
+            flexDirection: "row", alignItems: "center", justifyContent: "center",
+            gap: 6, paddingHorizontal: 12, opacity: pressed ? 0.78 : 1,
+          })}>
+          <Icon name="Activity" size={14} color={colors.accentForeground} />
+          <Text style={{ fontSize: 13, fontWeight: "600", color: colors.accentForeground }}>
+            {t("pill.openDashboard")}
+          </Text>
+        </Pressable>
+      </View>
     </View>
   );
 }

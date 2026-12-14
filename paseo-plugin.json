@@ -1,7 +1,7 @@
 {
   "id": "hotswap",
   "name": "HotSwap",
-  "description": "Automatically switches to your next backup model when your current model hits a quota limit or goes offline.",
+  "description": "Automatically switches to your next backup model when the current one hits a limit or goes offline.",
   "icon": "assets/icon.png",
   "media": [
     "assets/screenshot-status-en.png",
@@ -13,7 +13,7 @@
   "translations": {
     "ko": {
       "name": "HotSwap",
-      "description": "쓰던 AI 모델 한도가 끝나거나 오류가 나면, 묶어둔 같은 급의 다음 모델로 자동 전환해 작업을 이어 줍니다.",
+      "description": "쓰던 모델이 막히거나 오류가 나면, 정해둔 다음 모델로 자동 전환해 작업을 이어 줍니다.",
       "media": [
         "assets/screenshot-status-ko.png",
         "assets/screenshot-settings-ko.png"

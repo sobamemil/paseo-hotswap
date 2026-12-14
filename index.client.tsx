@@ -1,26 +1,49 @@
 import { Text } from "react-native";
-import { useTranslation, type PluginClientContext, type PluginSidebarItemProps } from "@getpaseo/plugin/client";
+import { useSettings, useTranslation, type PluginClientContext, type PluginSidebarItemProps } from "@getpaseo/plugin/client";
 import { SidebarRow } from "@getpaseo/plugin/client/ui";
-import { RouterPill, useRouterState } from "./client/RouterPill";
+import { RouterPill, useCatalog, useRouterState } from "./client/RouterPill";
 import { RouterSettingsScreen } from "./client/SettingsScreen";
 import { RouterStatusScreen } from "./client/StatusScreen";
 import { TimelineNotice } from "./client/TimelineNotice";
 import { messages } from "./client/i18n";
 import { TIMELINE_NOTICE_KIND } from "./shared/constants";
-import { TimelineNoticeDataSchema } from "./shared/types";
+import { routerSettings } from "./shared/settings";
+import { candidateKey, canonicalModelKey, TimelineNoticeDataSchema } from "./shared/types";
 
 function HotSwapSidebar({ host, theme, currentScreen, openScreen }: PluginSidebarItemProps) {
-  const { cooldowns } = useRouterState(host.id);
+  const { state, cooldowns } = useRouterState(host.id);
+  const settings = useSettings(routerSettings);
+  const providers = useCatalog(host.id).data?.providers ?? [];
   const { t } = useTranslation(messages);
   const { colors } = theme;
+  const data = state.data;
+  const tiers = settings.status === "ready" ? settings.values.tiers : [];
+  const hasExhaustedTier = Boolean(
+    data?.enabled && tiers.some(tier => {
+      if (!tier.candidates.some(candidate => candidate.enabled)) return false;
+      const health = data.tierHealth[tier.id] ?? [];
+      return !tier.candidates.some((candidate, index) => {
+        if (!candidate.enabled) return false;
+        const key = candidateKey(candidate.provider, candidate.model);
+        const status = health[index]?.key === key ? health[index] : health.find(h => h.key === key);
+        const canonical = canonicalModelKey(providers, candidate.provider, candidate.model);
+        const cooling = cooldowns.some(entry =>
+          entry.key === key || canonicalModelKey(providers, entry.provider, entry.model) === canonical,
+        );
+        return !cooling && (!status || status.status === "healthy");
+      });
+    }),
+  );
   return (
     <SidebarRow label={t("sidebar.label")} icon="Shuffle" active={currentScreen?.screenId === "status"}
       onPress={() => openScreen({ screenId: "status" })}
-      trailing={cooldowns.length ? (
-        <Text accessibilityLabel={t("cooldown.count", { count: cooldowns.length })}
-          style={{ backgroundColor: colors.surface2, color: colors.statusWarning, borderRadius: 10,
-            fontSize: 12, fontWeight: "700", paddingHorizontal: 7, paddingVertical: 2 }}>
-          {cooldowns.length}
+      trailing={hasExhaustedTier ? (
+        <Text accessibilityLabel={t("tier.noAvailable")}
+          style={{
+            backgroundColor: colors.surface2, color: colors.statusDanger, borderRadius: 10,
+            fontSize: 12, fontWeight: "700", paddingHorizontal: 7, paddingVertical: 2,
+          }}>
+          !
         </Text>
       ) : null} />
   );

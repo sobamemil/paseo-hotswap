@@ -4,24 +4,24 @@
 
 # HotSwap
 
-HotSwap automatically switches your Paseo chat to a backup model when your current model hits a quota limit or goes offline.
+HotSwap automatically switches your Paseo chat to the next backup model when the current one hits a limit or goes offline.
 
-Put comparable models into a group like **Flagship** (`Model A -> Model B -> Model C`). Keep using your normal chats, profiles, and schedules with no separate Auto model and no extra LLM calls.
+Put comparable models into a group like **Flagship** (`Model A -> Model B -> Model C`). Keep using your normal chats, profiles, and schedules with no separate Auto model and no extra model calls.
 
 ## Screenshots
 
 ![HotSwap status dashboard](assets/screenshot-status-en.png)
-*Live group status, paused models, and quick Pause model or Resume controls.*
+*Live group status, retry countdowns (`Retry in ...`) vs manual pauses, and quick Pause model or Resume controls.*
 
 ![HotSwap tier settings](assets/screenshot-settings-en.png)
-*Auto-detected model groups, ordered backup models, and the Local only toggle.*
+*Auto-detected model groups, ordered backup models first, and collapsible Group options.*
 
 ## What it does
 
 - **Skip unavailable models before starting**: Checks paused models, Paseo usage data, and optional local server health checks so new runs start on a healthy model.
-- **Continue interrupted chats in the same workspace**: Pauses the model on quota, rate, monthly limit, or overload errors and opens a continuation chat on the next model.
-- **Chain multiple backups**: If backup #2 also hits a limit mid-turn, HotSwap steps forward (`1 -> 2 -> 3`) up to your configured limit (default 2, max 5) without looping back.
-- **Live dashboard, pause/resume, and dry-run simulator**: Inspect group health with collapsible model lists, use **Pause model** or **Resume** in one tap, and test routing without spending quota.
+- **Continue interrupted chats in the same workspace**: Waits on the affected model after quota, rate, monthly limit, or overload errors and opens a continuation chat on the next model.
+- **Chain multiple backups**: If backup #2 also hits a limit mid-turn, HotSwap steps forward (`1 -> 2 -> 3`) up to your configured limit (default 3, max 5) without looping back.
+- **Live dashboard, pause/resume, and dry-run test**: Inspect group health with collapsible model lists, clearly distinguish automatic waits (`Retry in ...`) from manual pauses, use **Pause model** or **Resume** in one tap, and test routing without spending quota.
 
 ## Install
 
@@ -34,8 +34,8 @@ paseo plugin add git:sobamemil/paseo-hotswap
 ## Quick start
 
 1. Open **Settings → HotSwap** and auto-detect model groups in one click either **By tier** (`Flagship / Fast / Local`) or **By role** (`Orchestrator / Worker / Reviewer / Local`), or create a group manually.
-2. Order your backup models from top to bottom using the collapsible model lists, optionally pick a fallback group, and save.
-3. Open **HotSwap** in the sidebar to check live status, use **Pause model** or **Resume** on any model, or test routes in the simulator.
+2. Order your backup models from top to bottom, expand **Group options** if you need a fallback group or **Local only**, and save.
+3. Open **HotSwap** in the sidebar to check live status, use **Pause model** or **Resume** on any model, or test routes in the **Test** tab.
 
 ## Good to know
 

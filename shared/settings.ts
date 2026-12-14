@@ -15,7 +15,7 @@ export const RouterSettingsSchema = z.object({
   usePaseoUsageApi: z.boolean().default(true),
   useLocalHealthProbes: z.boolean().default(true),
   minRemainingPct: z.number().int().min(0).max(50).default(2),
-  maxFailoverHops: z.number().int().min(1).max(5).default(2),
+  maxFailoverHops: z.number().int().min(1).max(5).default(3),
   defaultRateLimitCooldownMin: z.number().int().min(1).max(1440).default(15),
   defaultMonthlyCooldownHours: z.number().int().min(1).max(720).default(24),
   defaultOverloadCooldownMin: z.number().int().min(1).max(120).default(5),

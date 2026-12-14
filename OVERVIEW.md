@@ -1,18 +1,18 @@
-HotSwap automatically switches your Paseo chat to a backup model when your current model hits a quota limit or goes offline.
+HotSwap automatically switches your Paseo chat to the next backup model when the current one hits a limit or goes offline.
 
-Put comparable models into a group like **Flagship** (`Model 1 -> Model 2 -> Model 3`). Keep using your normal chats, profiles, and schedules with no separate Auto model and no extra LLM calls.
+Put comparable models into a group like **Flagship** (`Model 1 -> Model 2 -> Model 3`). Keep using your normal chats, profiles, and schedules with no separate Auto model and no extra model calls.
 
 ## What it does
 
 - **Skip unavailable models before starting**: Checks paused models, Paseo usage data, and optional local server health checks so new runs start on a healthy model.
-- **Continue interrupted chats in the same workspace**: Pauses the model on quota, rate, monthly limit, or overload errors and opens a continuation chat on the next model.
-- **Chain multiple backups**: If backup #2 also hits a limit mid-turn, HotSwap steps forward (`1 -> 2 -> 3`) up to your configured limit (default 2, max 5) without looping back.
-- **Live dashboard, pause/resume, and dry-run simulator**: Inspect group health with collapsible model lists, use **Pause model** or **Resume** in one tap, and test routing without spending quota.
+- **Continue interrupted chats in the same workspace**: Waits on the affected model after quota, rate, monthly limit, or overload errors and opens a continuation chat on the next model.
+- **Chain multiple backups**: If backup #2 also hits a limit mid-turn, HotSwap steps forward (`1 -> 2 -> 3`) up to your configured limit (default 3, max 5) without looping back.
+- **Live dashboard, pause/resume, and dry-run test**: Inspect group health with collapsible model lists, clearly distinguish automatic waits (`Retry in ...`) from manual pauses, use **Pause model** or **Resume** in one tap, and test routing without spending quota.
 
 ## Setup
 
 1. Configure at least one provider in Paseo 0.20.3 or later.
-2. Open **Settings → HotSwap** and auto-detect model groups in one click either **By tier** (`Flagship / Fast / Local`) or **By role** (`Orchestrator / Worker / Reviewer / Local`), or create a group manually. Order your models using the collapsible model lists, then save.
+2. Open **Settings → HotSwap** and auto-detect model groups in one click either **By tier** (`Flagship / Fast / Local`) or **By role** (`Orchestrator / Worker / Reviewer / Local`), or create a group manually. Order your models, expand **Group options** if you need a fallback group or **Local only**, then save.
 3. Optionally add loopback HTTP health check URLs for local model servers, then open the **HotSwap** dashboard to check status, use **Pause model** or **Resume**, or test routes.
 
 ## Good to know

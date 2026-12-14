@@ -63,13 +63,13 @@ export function ToolbarButton({ colors, icon, title, onPress, disabled }: {
   );
 }
 
-export function HealthLabel({ colors, health, disabled }: {
-  colors: Colors; health?: CandidateHealth; disabled?: boolean;
+export function HealthLabel({ colors, health, disabled, compact = false }: {
+  colors: Colors; health?: CandidateHealth; disabled?: boolean; compact?: boolean;
 }) {
   const { t } = useTranslation(messages);
   const status = disabled ? "disabled" : health?.status;
   const statusLabel = status ? t(`health.${status}`) : t("health.unchecked");
-  const detailText = !disabled && health?.detail ? friendlyReason(health.detail, t) : "";
+  const detailText = !disabled && !compact && health?.detail ? friendlyReason(health.detail, t) : "";
   const color = !status || status === "disabled" ? colors.foregroundMuted :
     status === "healthy" ? colors.statusSuccess : status === "cooldown" ? colors.statusWarning : colors.statusDanger;
   return (
@@ -81,14 +81,14 @@ export function HealthLabel({ colors, health, disabled }: {
         {!disabled && health?.remainingPct != null && (
           <Text style={{
             backgroundColor: colors.surface2, color: colors.foreground, paddingVertical: 2,
-            paddingHorizontal: 7, borderRadius: 6, fontSize: 11, fontWeight: "600",
+            paddingHorizontal: 7, borderRadius: 6, fontSize: 12, fontWeight: "600",
           }}>
             {t("health.quota", { value: Math.round(health.remainingPct) })}
           </Text>
         )}
       </View>
       {!!detailText && detailText.trim().toLowerCase() !== statusLabel.trim().toLowerCase() && (
-        <Text style={{ color: colors.foregroundMuted, fontSize: 11 }}>{detailText}</Text>
+        <Text style={{ color: colors.foregroundMuted, fontSize: 12 }}>{detailText}</Text>
       )}
     </View>
   );
@@ -99,17 +99,42 @@ export type ModelChoice = {
 };
 export const emptyChoice: ModelChoice = { provider: "", model: "" };
 
-function ChoiceField({ label, items, value, onChange, optional }: {
-  label: string; items: { id: string; label: string }[]; value: string;
-  onChange(id: string): void; optional?: boolean;
+function ChoiceField({ label, items, value, onChange, optional, allowCustom = true }: {
+  label: string; items: { id: string; label: string; aliases?: string[] }[]; value: string;
+  onChange(id: string): void; optional?: boolean; allowCustom?: boolean;
 }) {
   const { t } = useTranslation(messages);
-  const [custom, setCustom] = useState(() => Boolean(value && items.length && !items.some(item => item.id === value)));
-  const manual = custom || !items.length || (!!value && !items.some(item => item.id === value));
+  const matched = value
+    ? items.find(item => item.id === value || item.aliases?.includes(value))
+    : undefined;
+  const [custom, setCustom] = useState(() => allowCustom && Boolean(value && items.length && !matched));
+
+  if (!allowCustom) {
+    if (!items.length && !value) return null;
+    const options = [
+      { value: "empty", label: optional ? t("model.default") : t("model.choose") },
+      ...items.map(item => ({
+        value: "id:" + item.id,
+        label: item.label || item.id,
+      })),
+      ...(value && !matched ? [{ value: "id:" + value, label: value }] : []),
+    ];
+    return (
+      <SettingsSelect label={label} value={matched ? "id:" + matched.id : value ? "id:" + value : "empty"}
+        options={options}
+        onValueChange={option => {
+          if (option === "empty" || option.startsWith("id:")) {
+            onChange(option === "empty" ? "" : option.slice(3));
+          }
+        }} />
+    );
+  }
+
+  const manual = custom || !items.length || (!!value && !matched);
   return (
     <>
       {!!items.length && (
-        <SettingsSelect label={label} value={manual ? "custom" : value ? "id:" + value : "empty"}
+        <SettingsSelect label={label} value={manual ? "custom" : matched ? "id:" + matched.id : "empty"}
           options={[
             { value: "empty", label: optional ? t("model.default") : t("model.choose") },
             ...items.map(item => ({
@@ -141,22 +166,26 @@ export function ModelFields({ providers, choice, onChange, advanced = false }: {
 }) {
   const { t } = useTranslation(messages);
   const provider = providers.find(p => p.id === choice.provider);
-  const model = provider?.models.find(m => m.id === choice.model);
+  const model = provider?.models.find(m => m.id === choice.model || m.aliases.includes(choice.model));
+  const hasProvider = Boolean(choice.provider.trim());
+  const hasModel = Boolean(choice.model.trim());
   return (
     <>
       <ChoiceField label={t("model.provider")} items={providers} value={choice.provider}
         onChange={value => onChange({ provider: value, model: "" })} />
-      <ChoiceField key={"model:" + choice.provider} label={t("model.model")} items={provider?.models ?? []} value={choice.model}
-        onChange={value => onChange({ ...choice, model: value, thinkingOptionId: undefined })} />
-      {advanced && (
-        <>
-          <ChoiceField key={"mode:" + choice.provider} label={t("model.mode")}
-            items={provider?.modes ?? []} value={choice.modeId ?? ""} optional
-            onChange={value => onChange({ ...choice, modeId: value || undefined })} />
-          <ChoiceField key={"thinking:" + candidateKey(choice.provider, choice.model)} label={t("model.thinking")}
-            items={model?.thinkingOptions ?? []} value={choice.thinkingOptionId ?? ""} optional
-            onChange={value => onChange({ ...choice, thinkingOptionId: value || undefined })} />
-        </>
+      {hasProvider && (
+        <ChoiceField key={"model:" + choice.provider} label={t("model.model")} items={provider?.models ?? []} value={choice.model}
+          onChange={value => onChange({ ...choice, model: value, thinkingOptionId: undefined })} />
+      )}
+      {advanced && hasProvider && ((provider?.modes.length ?? 0) > 0 || Boolean(choice.modeId)) && (
+        <ChoiceField key={"mode:" + choice.provider} label={t("model.mode")} allowCustom={false}
+          items={provider?.modes ?? []} value={choice.modeId ?? ""} optional
+          onChange={value => onChange({ ...choice, modeId: value || undefined })} />
+      )}
+      {advanced && hasProvider && hasModel && ((model?.thinkingOptions.length ?? 0) > 0 || Boolean(choice.thinkingOptionId)) && (
+        <ChoiceField key={"thinking:" + candidateKey(choice.provider, choice.model)} label={t("model.thinking")} allowCustom={false}
+          items={model?.thinkingOptions ?? []} value={choice.thinkingOptionId ?? ""} optional
+          onChange={value => onChange({ ...choice, thinkingOptionId: value || undefined })} />
       )}
     </>
   );
@@ -471,14 +500,15 @@ export function RouterStatusScreen({ host, layout, theme, navigation, openSettin
       {/* Slim 3-Column Summary Strip */}
       {(() => {
         const cellPad = layout.compact
-          ? { paddingHorizontal: 10, paddingVertical: 10 }
+          ? { paddingHorizontal: 12, paddingVertical: 12 }
           : { paddingHorizontal: 16, paddingVertical: 12 };
         const valueSize = layout.compact ? 17 : 20;
         const clearAllButton = cooldownCount > 0 ? (
           <Pressable accessibilityRole="button" accessibilityLabel={t("cooldown.all")}
             disabled={busy} onPress={() => clear.mutate(null)}
             style={({ pressed }) => ({
-              minHeight: 28, paddingHorizontal: 9, borderRadius: 7, borderWidth: 1,
+              minHeight: layout.compact ? 34 : 30, paddingHorizontal: layout.compact ? 12 : 10,
+              borderRadius: 8, borderWidth: 1,
               borderColor: colors.border, backgroundColor: colors.surface2,
               justifyContent: "center", alignItems: "center",
               opacity: busy ? 0.4 : pressed ? 0.7 : 1,
@@ -553,8 +583,8 @@ export function RouterStatusScreen({ host, layout, theme, navigation, openSettin
               }}>
                 <View style={{ flexDirection: "row", alignItems: "center", gap: 8, flex: 1 }}>
                   <ProviderIcon color={colors.foreground} provider={entry.provider} size={16} />
-                  <View style={{ flex: 1, gap: 1 }}>
-                    <Text style={{ fontSize: 13, fontWeight: "600", color: colors.foreground }}>{display.combined}</Text>
+                  <View style={{ flex: 1, gap: 2 }}>
+                    <Text style={{ fontSize: 14, fontWeight: "600", color: colors.foreground }}>{display.combined}</Text>
                     <Text style={{ fontSize: 12, color: colors.foregroundMuted }}>{reasonText}</Text>
                   </View>
                 </View>
@@ -567,13 +597,16 @@ export function RouterStatusScreen({ host, layout, theme, navigation, openSettin
                     paddingHorizontal: 8, paddingVertical: 4,
                   }}>
                     <Text style={{ fontSize: 12, fontWeight: "600", color: colors.statusWarning }}>
-                      {t("cooldown.inlinePaused", { time: formatCountdown(entry.expiresAt, now, locale) })}
+                      {t(entry.reason === "manual" ? "cooldown.inlinePaused" : "cooldown.retryIn", {
+                        time: formatCountdown(entry.expiresAt, now, locale),
+                      })}
                     </Text>
                   </View>
                   <Pressable accessibilityRole="button" accessibilityLabel={t("cooldown.clear")}
                     disabled={busy} onPress={() => clear.mutate(entry.key)}
                     style={({ pressed }) => ({
-                      minHeight: 28, paddingHorizontal: 10, borderRadius: 7, borderWidth: 1,
+                      minHeight: layout.compact ? 34 : 30, paddingHorizontal: layout.compact ? 12 : 10,
+                      borderRadius: 8, borderWidth: 1,
                       borderColor: colors.border, backgroundColor: colors.surface2,
                       justifyContent: "center", alignItems: "center",
                       opacity: busy ? 0.4 : pressed ? 0.7 : 1,
@@ -598,7 +631,7 @@ export function RouterStatusScreen({ host, layout, theme, navigation, openSettin
             <Pressable key={item.id} accessibilityRole="tab" accessibilityState={{ selected: active }}
               onPress={() => setTab(item.id)}
               style={({ pressed }) => ({
-                flex: 1, minHeight: 34, borderRadius: 7,
+                flex: 1, minHeight: layout.compact ? 38 : 34, borderRadius: 7,
                 backgroundColor: active ? colors.surface2 : "transparent",
                 flexDirection: "row", alignItems: "center", justifyContent: "center", gap: 6,
                 paddingHorizontal: 8, opacity: pressed && !active ? 0.75 : 1,
@@ -654,7 +687,7 @@ export function RouterStatusScreen({ host, layout, theme, navigation, openSettin
                 accessibilityLabel={t(allCollapsed ? "tier.expandAll" : "tier.collapseAll")}
                 onPress={toggleAllCollapsed}
                 style={({ pressed }) => ({
-                  minHeight: 28, paddingHorizontal: 10, borderRadius: 7, borderWidth: 1,
+                  minHeight: layout.compact ? 34 : 30, paddingHorizontal: 10, borderRadius: 8, borderWidth: 1,
                   borderColor: colors.border, backgroundColor: colors.surface1,
                   flexDirection: "row", alignItems: "center", gap: 5,
                   opacity: pressed ? 0.7 : 1,
@@ -698,7 +731,7 @@ export function RouterStatusScreen({ host, layout, theme, navigation, openSettin
                       backgroundColor: colors.surface2, borderRadius: 6,
                       paddingHorizontal: 7, paddingVertical: 2,
                     }}>
-                      <Text style={{ fontSize: 11, fontWeight: "600", color: colors.foregroundMuted }}>
+                      <Text style={{ fontSize: 12, fontWeight: "600", color: colors.foregroundMuted }}>
                         {t("tier.countCompact", { count: entries.length })}
                       </Text>
                     </View>
@@ -708,8 +741,8 @@ export function RouterStatusScreen({ host, layout, theme, navigation, openSettin
                         paddingHorizontal: 7, paddingVertical: 2,
                         flexDirection: "row", alignItems: "center", gap: 4,
                       }}>
-                        <Icon name="Lock" size={11} color={colors.foregroundMuted} />
-                        <Text style={{ fontSize: 11, color: colors.foregroundMuted }}>{t("tier.localOnly")}</Text>
+                        <Icon name="Lock" size={12} color={colors.foregroundMuted} />
+                        <Text style={{ fontSize: 12, color: colors.foregroundMuted }}>{t("tier.localOnly")}</Text>
                       </View>
                     ) : fallbackTarget ? (
                       <View style={{
@@ -717,8 +750,8 @@ export function RouterStatusScreen({ host, layout, theme, navigation, openSettin
                         paddingHorizontal: 7, paddingVertical: 2,
                         flexDirection: "row", alignItems: "center", gap: 4,
                       }}>
-                        <Icon name="CornerDownRight" size={11} color={colors.foregroundMuted} />
-                        <Text style={{ fontSize: 11, color: colors.foregroundMuted }}>{fallbackTarget.name}</Text>
+                        <Icon name="CornerDownRight" size={12} color={colors.foregroundMuted} />
+                        <Text style={{ fontSize: 12, color: colors.foregroundMuted }}>{fallbackTarget.name}</Text>
                       </View>
                     ) : null}
                   </View>
@@ -782,24 +815,24 @@ export function RouterStatusScreen({ host, layout, theme, navigation, openSettin
                       {/* Left Side */}
                       <View style={{
                         flex: 1, flexDirection: "row", alignItems: "center",
-                        gap: 10, opacity: isDimmed ? 0.58 : 1,
+                        gap: 10, opacity: isDimmed ? 0.74 : 1,
                       }}>
                         <View style={{
-                          width: 24, height: 24, borderRadius: 12,
+                          width: 26, height: 26, borderRadius: 13,
                           alignItems: "center", justifyContent: "center",
                           backgroundColor: colors.surface2,
                           borderWidth: isPick ? 1.5 : 1,
                           borderColor: isPick ? colors.statusSuccess : colors.border,
                         }}>
                           <Text style={{
-                            fontSize: 11, fontWeight: "700",
+                            fontSize: 12, fontWeight: "700",
                             color: isPick ? colors.statusSuccess : colors.foregroundMuted,
                           }}>
                             {index + 1}
                           </Text>
                         </View>
                         <ProviderIcon color={colors.foreground} provider={candidate.provider} size={18} />
-                        <View style={{ flex: 1, gap: 2 }}>
+                        <View style={{ flex: 1, gap: 3 }}>
                           <View style={{ flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: 6 }}>
                             <Text style={{
                               fontSize: 14, fontWeight: isPick ? "600" : "500",
@@ -812,7 +845,7 @@ export function RouterStatusScreen({ host, layout, theme, navigation, openSettin
                                 borderRadius: 5, paddingHorizontal: 6, paddingVertical: 1,
                                 backgroundColor: colors.surface2,
                               }}>
-                                <Text style={{ fontSize: 11, fontWeight: "600", color: colors.statusSuccess }}>
+                                <Text style={{ fontSize: 12, fontWeight: "600", color: colors.statusSuccess }}>
                                   {t("tier.activePick")}
                                 </Text>
                               </View>
@@ -832,10 +865,12 @@ export function RouterStatusScreen({ host, layout, theme, navigation, openSettin
                         {cooling ? (
                           <View style={{
                             backgroundColor: colors.surface2, borderRadius: 7,
-                            paddingHorizontal: 8, paddingVertical: 4,
+                            paddingHorizontal: 9, paddingVertical: 5,
                           }}>
                             <Text style={{ fontSize: 12, fontWeight: "600", color: colors.statusWarning }}>
-                              {t("cooldown.inlinePaused", { time: formatCountdown(cooling.expiresAt, now, locale) })}
+                              {t(cooling.reason === "manual" ? "cooldown.inlinePaused" : "cooldown.retryIn", {
+                                time: formatCountdown(cooling.expiresAt, now, locale),
+                              })}
                             </Text>
                           </View>
                         ) : !candidate.enabled ? (
@@ -849,7 +884,7 @@ export function RouterStatusScreen({ host, layout, theme, navigation, openSettin
                               backgroundColor: colors.surface2, borderRadius: 6,
                               paddingHorizontal: 6, paddingVertical: 2,
                             }}>
-                              <Text style={{ fontSize: 11, fontWeight: "600", color: colors.foregroundMuted }}>0%</Text>
+                              <Text style={{ fontSize: 12, fontWeight: "600", color: colors.foregroundMuted }}>0%</Text>
                             </View>
                           </View>
                         ) : status?.status === "probe_offline" || status?.status === "provider_unavailable" ? (
@@ -889,7 +924,8 @@ export function RouterStatusScreen({ host, layout, theme, navigation, openSettin
                           <Pressable accessibilityRole="button" accessibilityLabel={t("cooldown.clear")}
                             disabled={busy || !data} onPress={() => clear.mutate(cooling.key)}
                             style={({ pressed }) => ({
-                              minHeight: 28, paddingHorizontal: 10, borderRadius: 7, borderWidth: 1,
+                              minHeight: layout.compact ? 34 : 30, paddingHorizontal: layout.compact ? 12 : 10,
+                              borderRadius: 8, borderWidth: 1,
                               borderColor: colors.border, backgroundColor: colors.surface2,
                               justifyContent: "center", alignItems: "center",
                               opacity: busy || !data ? 0.4 : pressed ? 0.7 : 1,
@@ -961,7 +997,7 @@ export function RouterStatusScreen({ host, layout, theme, navigation, openSettin
                   <Pressable accessibilityRole="button" accessibilityLabel={t("screen.chat")}
                     onPress={() => navigation.openAgent({ agentId: target, serverId: host.id })}
                     style={({ pressed }) => ({
-                      alignSelf: "flex-start", minHeight: 28, paddingHorizontal: 10, borderRadius: 7,
+                      alignSelf: "flex-start", minHeight: layout.compact ? 34 : 30, paddingHorizontal: 10, borderRadius: 8,
                       borderWidth: 1, borderColor: colors.border, backgroundColor: colors.surface2,
                       flexDirection: "row", alignItems: "center", gap: 5, opacity: pressed ? 0.7 : 1,
                     })}>
