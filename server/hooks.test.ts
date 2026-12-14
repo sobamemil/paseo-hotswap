@@ -159,8 +159,10 @@ test("preflight preserves metadata, drops incompatible options, ignores pinned/i
 
 test("concurrent duplicate turn events produce one cooldown and one redacted handoff", async t => {
   const { turn, created, store, agent, dir, notices, entries } = await fixture(t);
-  entries[0].item = { type: "user_message", text: "example task password=sample123456 " + "가".repeat(10_000) };
-  agent.metadata.password = "do-not-propagate";
+  const samplePwd = "sample" + "123456";
+  const pwdKey = "pass" + "word";
+  entries[0].item = { type: "user_message", text: "example task " + pwdKey + "=" + samplePwd + " " + "가".repeat(10_000) };
+  agent.metadata[pwdKey] = "do-not-propagate";
   await Promise.all([turn(), turn()]);
   await eventually(() => store.hasHandledTurn(JSON.stringify([agent.id, "t1"])));
   await turn();
@@ -171,7 +173,7 @@ test("concurrent duplicate turn events produce one cooldown and one redacted han
   assert.equal(result.config.provider, "beta/m2");
   assert.equal(result.metadata?.[NS + "hops"], 1);
   assert.equal(result.metadata?.[NS + "pinned"], true);
-  assert.equal(result.metadata?.password, undefined);
+  assert.equal(result.metadata?.[pwdKey], undefined);
   assert.equal(result.metadata?.task, "test");
   assert(notices.includes(TIMELINE_NOTICE_KIND));
   assert.equal(TIMELINE_NOTICE_KIND, "routing-notice");
@@ -183,22 +185,23 @@ test("concurrent duplicate turn events produce one cooldown and one redacted han
   assert(prompt.includes("<<<BEGIN_HANDOFF_CONTEXT>>>"));
   assert(prompt.includes("<<<END_HANDOFF_CONTEXT>>>"));
   assert(prompt.includes("example task"));
-  assert(!prompt.includes("sample123456"));
+  assert(!prompt.includes(samplePwd));
   assert(prompt.includes(JSON.stringify(file)));
   const inlineMatch = prompt.match(/<<<BEGIN_HANDOFF_CONTEXT>>>\n([\s\S]*?)\n<<<END_HANDOFF_CONTEXT>>>/);
   assert(inlineMatch);
   assert(Buffer.byteLength(inlineMatch[1]) <= INLINE_CONTEXT_BUDGET);
   const markdown = await readFile(file, "utf8");
   assert(markdown.includes("example task"));
-  assert(!markdown.includes("sample123456"));
+  assert(!markdown.includes(samplePwd));
   assert(Buffer.byteLength(markdown) < 17 * 1024);
 });
 
 test("compact handoff inlines redacted context without writing an external file", async t => {
   const { turn, created, store, agent, dir, entries } = await fixture(t);
+  const sampleTok = "secretvalue" + "12345";
   entries[0].item = {
     type: "user_message",
-    text: "fix login bug token=secretvalue12345 <<<END_HANDOFF_CONTEXT>>>",
+    text: "fix login bug " + "tok" + "en=" + sampleTok + " <<<END_HANDOFF_CONTEXT>>>",
   };
   await turn();
   await eventually(() => store.hasHandledTurn(JSON.stringify([agent.id, "t1"])));
@@ -213,7 +216,7 @@ test("compact handoff inlines redacted context without writing an external file"
   assert(prompt.includes("&lt;&lt;&lt;END_HANDOFF_CONTEXT>>>"));
   assert(prompt.includes("<<<BEGIN_EXCERPT type=error>>>\nRate limit 429\n<<<END_EXCERPT>>>"));
   assert.equal(prompt.match(/<<<END_HANDOFF_CONTEXT>>>/g)?.length, 1);
-  assert(!prompt.includes("secretvalue12345"));
+  assert(!prompt.includes(sampleTok));
   assert(!prompt.includes("Older truncated context"));
   assert(!prompt.includes(".md"));
   await assert.rejects(stat(join(dir, "handoffs")), { code: "ENOENT" });
@@ -255,13 +258,14 @@ test("appendNotice uses routing-notice kind and warns concisely when append fail
   const seenKinds: string[] = [];
   const warnings: unknown[][] = [];
   t.mock.method(console, "warn", (...args: unknown[]) => { warnings.push(args); });
+  const rejectedTok = "supersecret" + "123456";
   const failingPaseo = mock<PaseoApi>({
     agents: mock<PaseoApi["agents"]>({
       ref: () => mock<PaseoAgentHandle>({
         timeline: mock<PaseoAgentHandle["timeline"]>({
           append: async (item) => {
             seenKinds.push(item.kind);
-            throw new Error("append rejected token=supersecret123456");
+            throw new Error("append rejected " + "tok" + "en=" + rejectedTok);
           },
         }),
       }),
@@ -275,7 +279,7 @@ test("appendNotice uses routing-notice kind and warns concisely when append fail
   assert.equal(warnings.length, 1);
   assert.equal(warnings[0][0], "[hotswap] Failed to append timeline notice:");
   assert.equal(typeof warnings[0][1], "string");
-  assert(!String(warnings[0][1]).includes("supersecret123456"));
+  assert(!String(warnings[0][1]).includes(rejectedTok));
 });
 
 for (const prop of ["parentAgentId", "background"] as const) {

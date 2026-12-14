@@ -1,22 +1,32 @@
-HotSwap routes Paseo tasks among the models you group into tiers. It checks availability before a task starts and can continue an interrupted turn on another model. A fixed set of rules chooses the route without asking another language model.
+HotSwap automatically switches your Paseo chat to a backup model when your current model hits a quota limit or goes offline.
 
-## How it works
+Put comparable models into a tier like **Flagship** (`Model 1 -> Model 2 -> Model 3`). Keep using your normal chats, profiles, and schedules with no separate Auto model and no extra LLM calls.
 
-Before an agent starts, HotSwap checks saved cooldowns, Paseo usage data and any local health checks you enabled. It looks for an available model in the configured order, including a configured fallback tier only when **Local only** is off. If the check times out or no alternative is available, Paseo receives the original request.
+## What it does
 
-When a provider reports a quota, rate, monthly usage or overload limit during a turn, HotSwap records a cooldown for that route. With mid-turn handoff enabled, it can start a continuation agent in the same workspace. The new agent receives a bounded redacted excerpt of the recent conversation directly in its continuation prompt, keeps the title and original system prompt, and cannot gain a more permissive permission mode.
+- **Skip unavailable models before starting**: Checks saved cooldowns, Paseo usage data, and optional local server health checks so new runs start on a healthy model.
+- **Continue interrupted chats in the same workspace**: Records a cooldown on quota, rate, monthly limit, or overload errors and opens a continuation chat on the next model.
+- **Chain multiple backups**: If backup #2 also hits a limit mid-turn, HotSwap steps forward (`1 -> 2 -> 3`) up to your configured limit (default 2, max 5) without looping back.
+- **Live dashboard, manual pause/clear, and dry-run simulator**: Inspect tier health, pause any model or clear cooldowns in one tap, and test routing without spending quota.
 
 ## Setup
 
-1. Configure your providers in Paseo 0.20.3 or later.
-2. Open **Settings → HotSwap**. Select **Auto-detect from my providers** or create your own tiers. Review the model order and any fallback tier.
-3. **Local only** locks routing to this tier and prevents fallback to another tier. Put only local models in it. HotSwap does not verify where each model runs.
-4. For local servers, optionally add a loopback HTTP health check URL.
+1. Configure at least one provider in Paseo 0.20.3 or later.
+2. Open **Settings → HotSwap** and click **Auto-detect from my providers** (or create tiers manually), order your models, and save.
+3. Optionally add loopback HTTP health check URLs for local model servers, then use the **HotSwap** dashboard to check status or test routes.
+
+## Good to know
+
+- **Continuation opens a new chat**: Handoff starts a new chat in the same workspace with the original title, system prompt, and up to 16 KB of redacted recent context inline. Longer chats write a `0600` overflow Markdown file (up to 100 KB) that is pruned after 48 hours.
+- **No permission escalation**: Read-only (`plan`) or interactive chats never move to a broader or unattended mode on another provider. Candidates without a safe matching mode are skipped.
+- **Subagents and background agents**: Pre-flight switching runs automatically for all agents, while mid-turn handoff for subagents and background agents stays off by default (you can enable either in **Settings → HotSwap**).
+- **Local-only tier boundary**: Turning on **Local only** locks routing inside that tier and blocks fallback to other tiers. HotSwap does not check where each model runs, so put only local models in a **Local only** tier.
+- **Loopback-only local health checks**: Optional health check URLs only allow loopback HTTP addresses (`http://127.0.0.1`, `http://localhost`, `http://[::1]`), such as `http://127.0.0.1:11434/api/tags` for Ollama or `http://127.0.0.1:8080/v1/models` for llama.cpp.
 
 ## Data access and limits
 
-HotSwap reads the model and mode catalog, Paseo usage data and recent timeline entries. Optional health checks contact only loopback HTTP URLs you configure on `127.0.0.1`, `localhost` or `::1`.
+HotSwap reads the Paseo model and mode catalog, Paseo usage data, and recent timeline entries. Optional local health checks contact only loopback HTTP URLs you configure on `127.0.0.1`, `localhost`, or `::1`.
 
-HotSwap stores cooldowns and recent routing history in `$PASEO_HOME/plugin-data/hotswap`. Files use `0600` permissions and directories use `0700`. A mid-turn handoff includes up to 16 KB of redacted recent conversation context inline in the continuation prompt. When conversation history exceeds that inline limit, HotSwap also writes an optional `0600` overflow Markdown transcript (up to 100 KB) and prunes overflow transcripts older than 48 hours. Redaction masks common credential formats, but sensitive information can remain.
+Cooldowns, recent routing history, and optional handoff overflow files are stored locally under `$PASEO_HOME/plugin-data/hotswap` with `0700` directory permissions and `0600` file permissions. Redaction masks common API keys, tokens, and URIs, though it cannot guarantee removing every secret.
 
-The replacement provider receives recent conversation context and the original system prompt. Its usual charges may apply. Disable mid-turn handoff to prevent this transfer. To keep work on your device, check that every model in your local-only tier runs locally.
+During a mid-turn handoff, the replacement provider receives the redacted recent context and the original system prompt, and normal provider charges apply. Turn off mid-turn handoff in **Settings → HotSwap** if context must stay on the original provider.

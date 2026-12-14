@@ -1,19 +1,31 @@
+<p align="center">
+  <img src="assets/icon.png" alt="HotSwap icon" width="72" />
+</p>
+
 # HotSwap
 
-HotSwap helps Paseo continue a task when a provider hits a limit or goes offline. It checks model availability before the first request and can hand an interrupted turn to another model in the same workspace. Routing follows your rules and does not call a separate language model.
+HotSwap automatically switches your Paseo chat to a backup model when your current model hits a quota limit or goes offline.
 
-## What you can configure
+Group comparable models into a tier like **Flagship** (`Model A -> Model B -> Model C`). Keep using your normal chats, profiles, and schedules with no separate Auto model and no extra LLM calls.
 
-- Group comparable models into ordered tiers and choose a fallback tier.
-- Skip routes already on cooldown before starting an agent.
-- Continue an interrupted turn on an available model without increasing permissions.
-- Prevent routing outside the current tier, even when every candidate is unavailable.
-- Detect configured providers in one click and preview choices in the dry-run simulator.
-- Use the settings interface in English or Korean.
+## Screenshots
 
-## Installation
+![HotSwap status dashboard](assets/screenshot-status-en.png)
+*Live tier status, active cooldowns, and quick pause or clear buttons.*
 
-Use Paseo 0.20.3 or later with at least one configured provider.
+![HotSwap tier settings](assets/screenshot-settings-en.png)
+*Auto-detected tiers, ordered backup models, and the Local only toggle.*
+
+## What it does
+
+- **Skip unavailable models before starting**: Checks saved cooldowns, Paseo usage data, and optional local server health checks so new runs start on a healthy model.
+- **Continue interrupted chats in the same workspace**: Records a cooldown on quota, rate, monthly limit, or overload errors and opens a continuation chat on the next model.
+- **Chain multiple backups**: If backup #2 also hits a limit mid-turn, HotSwap steps forward (`1 -> 2 -> 3`) up to your configured limit (default 2, max 5) without looping back.
+- **Live dashboard, manual pause/clear, and dry-run simulator**: Inspect tier health, pause any model or clear cooldowns in one tap, and test routing without spending quota.
+
+## Install
+
+Requires Paseo 0.20.3 or later with at least one configured provider.
 
 ```sh
 paseo plugin add git:sobamemil/paseo-hotswap
@@ -21,21 +33,28 @@ paseo plugin add git:sobamemil/paseo-hotswap
 
 ## Quick start
 
-1. Open **Settings → HotSwap** and select **Auto-detect from my providers**.
-2. Review the proposed tiers. Put your preferred model first and add at least one alternative for failover.
-3. Choose a fallback tier only if it is safe to share the task with those providers. Enabling **Local only** locks routing to the current tier and disables fallback to another tier. Place only local models in that tier. HotSwap does not check where the models run. You can add loopback HTTP health checks for local servers.
-4. Use the dry-run simulator to check which model would receive a task if your preferred model were unavailable.
-5. Enable mid-turn handoff if you want another agent to continue after a provider limit interrupts a turn.
+1. Open **Settings → HotSwap** and click **Auto-detect from my providers** (or create tiers manually).
+2. Order your backup models from top to bottom, optionally pick a fallback tier, and save.
+3. Open **HotSwap** in the sidebar to check live status, pause or clear cooldowns, or test routes in the simulator.
 
-A continuation inlines up to 16 KB of redacted recent conversation context directly in the prompt alongside the original system prompt, and writes an optional `0600` overflow transcript (pruned after 48 hours) only when history is longer. Redaction is not exhaustive, and provider charges may apply. For details, see the [English overview](OVERVIEW.md) or [한국어 안내](OVERVIEW.ko.md).
+## Good to know
+
+- **Continuation opens a new chat**: Handoff starts a new chat in the same workspace with the original title, system prompt, and up to 16 KB of redacted recent context inline. Longer chats write a `0600` overflow Markdown file (up to 100 KB) that is pruned after 48 hours.
+- **No permission escalation**: Read-only (`plan`) or interactive chats never move to a broader or unattended mode on another provider. Candidates without a safe matching mode are skipped.
+- **Subagents and background agents**: Pre-flight switching runs automatically for all agents, while mid-turn handoff for subagents and background agents stays off by default (you can enable either in **Settings → HotSwap**).
+- **Local-only tier boundary**: Turning on **Local only** blocks fallback to other tiers. HotSwap does not check where each model runs, so put only local models in a **Local only** tier.
+- **Loopback-only local health checks**: Optional health check URLs only allow loopback HTTP addresses (`http://127.0.0.1`, `http://localhost`, `http://[::1]`), such as `http://127.0.0.1:11434/api/tags` for Ollama or `http://127.0.0.1:8080/v1/models` for llama.cpp.
+- **Privacy and billing**: Mid-turn handoff sends redacted recent context and the original system prompt to the replacement provider under normal provider billing. Common keys, tokens, and URIs are masked, though redaction cannot guarantee removing every secret, so turn off mid-turn handoff if context must stay on one provider.
+
+## More documentation
+
+- [English overview](OVERVIEW.md)
+- [한국어 설명](OVERVIEW.ko.md)
 
 ## Local development
 
-From a checkout with Node.js and npm available, install the development dependencies and run the type checker and tests:
-
 ```sh
-npm install
-npm run check
+npm install && npm run check
 ```
 
 ## License

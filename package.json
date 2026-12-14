@@ -1,7 +1,7 @@
 {
   "name": "paseo-hotswap",
-  "version": "0.1.0",
-  "description": "Automatically reroute Paseo tasks across model tiers before start or mid-turn when quotas run out or providers go offline.",
+  "version": "0.1.1",
+  "description": "Automatically switches to your next backup model when your current model hits a quota limit or goes offline.",
   "license": "MIT",
   "repository": {
     "type": "git",
