@@ -98,6 +98,7 @@ const reliabilitySwitches = [
   ["usePaseoUsageApi", "usePaseoUsageApiHint"],
   ["useLocalHealthProbes", "useLocalHealthProbesHint"],
   ["failoverSubagents", "failoverSubagentsHint"],
+  ["relaySubagentResultToParent", "relaySubagentResultToParentHint"],
   ["failoverBackgroundAgents", "failoverBackgroundAgentsHint"],
 ] as const;
 const thresholds = [

@@ -23,6 +23,10 @@ Put comparable models into a group like **Flagship** (`Model A -> Model B -> Mod
 - **Chain multiple backups**: If backup #2 also hits a limit mid-turn, HotSwap steps forward (`1 -> 2 -> 3`) up to your configured limit (default 3, max 5) without looping back.
 - **Live dashboard, pause/resume, and dry-run test**: Inspect group health with collapsible model lists, clearly distinguish automatic waits (`Retry in ...`) from manual pauses, use **Pause model** or **Resume** in one tap, and test routing without spending quota.
 
+- **Quota by window**: Model rows can show `5h 48% · wk 79%`. Exhausted windows stand out with their reset times. Offline or unavailable status takes priority over cached quota.
+- **Setting tips**: Tap or click the ⓘ beside a setting to show a short explanation. Tips stay collapsed on mobile and desktop until opened.
+- **Results back to the parent**: After a subagent is handed off, HotSwap queues its terminal result for the parent without interrupting the parent's turn. It keeps the original subagent ID across switches, follows the parent's own handoff, attempts delivery once, masks common secrets, and caps the text at 8 KB without splitting a UTF-8 character.
+
 ## Install
 
 Requires Paseo 0.20.3 or later with at least one configured provider.

@@ -4,7 +4,10 @@ import type { PluginHookEvents, PluginHookRequests, PluginServerContext } from "
 import type { RouterSettings } from "../shared/settings";
 import { candidateKey } from "../shared/types";
 import { buildCatalog } from "./catalog";
-import { appendNotice, executeMidflightHandoff, NS, redactSecrets, type RoutingServices } from "./handoff";
+import {
+  appendNotice, executeMidflightHandoff, NS, redactSecrets, relayHandoffResultToParent,
+  waitForHandoffTarget, type RelayStatus, type RoutingServices,
+} from "./handoff";
 export { NS } from "./handoff";
 import { computeCooldownExpiry, detectLimitFailure } from "./limit-detector";
 import { evaluateRoute } from "./router-engine";
@@ -28,6 +31,20 @@ function remember<T>(cache: Map<string, T>, key: string, value: T) {
   }
 }
 
+function hasHandoffLineage(metadata: Record<string, unknown>): boolean {
+  return [metadata[NS + "handoffFrom"], metadata[NS + "relayOriginAgentId"]]
+    .some(value => typeof value === "string" && value.length > 0);
+}
+
+function relayRoute(value: unknown): { provider: string; model: string } | undefined {
+  if (typeof value !== "string") return undefined;
+  const separator = value.indexOf("::");
+  if (separator < 0) return undefined;
+  const provider = value.slice(0, separator).trim();
+  const model = value.slice(separator + 2).trim();
+  return provider && model ? { provider, model } : undefined;
+}
+
 function background(operation: () => Promise<unknown>) {
   void Promise.resolve().then(operation).catch(() => undefined);
 }
@@ -37,6 +54,7 @@ export function registerHooks(server: Pick<PluginServerContext, "addHook">, serv
   const pending = new Map<string, { prompt: string; expires: number }>();
   const prompts = new Map<string, string>();
   const processing = new Set<string>();
+  const relaying = new Set<string>();
   let disposed = false;
   const expirePending = () => {
     const now = Date.now();
@@ -127,27 +145,91 @@ export function registerHooks(server: Pick<PluginServerContext, "addHook">, serv
       const now = new Date();
       const failure = detectLimitFailure({ outcome, turnItems: entries.map(e => e.item),
         includeOverload: settings.overloadTriggersFailover, observedAt: now });
-      if (!failure) return;
+      const tryRelay = async (
+        status: RelayStatus,
+        snap: NonNullable<Awaited<ReturnType<typeof handle.refresh>>>["agent"] | undefined,
+        failureMessage?: string,
+        resolvedModel?: string,
+      ) => {
+        if (disposed || !settings.relaySubagentResultToParent || !snap || snap.archivedAt ||
+          snap.internal || snap.status === "running" || snap.activeTurn ||
+          (snap.pendingPermissions?.length ?? 0) > 0) return;
+        const meta = { ...agent.metadata, ...snap.metadata };
+        const handoffFrom = meta[NS + "handoffFrom"];
+        const handoffTo = meta[NS + "handoffTo"];
+        const relayParentId = meta[NS + "relayParentId"];
+        const originAgentId = meta[NS + "relayOriginAgentId"];
+        if (typeof handoffFrom !== "string" || !handoffFrom) return;
+        if ((typeof handoffTo === "string" && handoffTo) || await waitForHandoffTarget(store, agent.id) || disposed) return;
+        if (typeof relayParentId !== "string" || !relayParentId) return;
+        if (typeof originAgentId !== "string" || !originAgentId) return;
+        if (meta[NS + "relayedToParent"] || store.hasRelayedOrigin(originAgentId) || relaying.has(originAgentId)) return;
+        const route = relayRoute(meta[NS + "routedTo"]);
+        const prov = snap.provider || agent.provider || route?.provider || "unknown";
+        const routeModel = route?.provider.toLowerCase() === prov.toLowerCase() ? route.model : undefined;
+        const mod = snap.model?.trim() || snap.runtimeInfo?.model?.trim() || resolvedModel || routeModel || "unknown";
+        relaying.add(originAgentId);
+        try {
+          await relayHandoffResultToParent({
+            store, paseo, agent, originAgentId, relayParentId,
+            provider: prov, model: mod, status, entries, failureMessage,
+          });
+        } finally {
+          relaying.delete(originAgentId);
+        }
+      };
+
+      if (!failure) {
+        if (!settings.relaySubagentResultToParent || !hasHandoffLineage(agent.metadata) ||
+          (outcome.kind !== "completed" && outcome.kind !== "failed")) return;
+        const snapshot = (await handle.refresh())?.agent;
+        await tryRelay(
+          outcome.kind === "completed" ? "completed" : "failed",
+          snapshot,
+          outcome.kind === "failed" ? outcome.error.message : undefined,
+        );
+        return;
+      }
       const snapshot = (await handle.refresh())?.agent;
       const provider = snapshot?.provider ?? agent.provider;
       if (!provider) return;
-      const model = snapshot?.model?.trim() || snapshot?.runtimeInfo?.model?.trim()
+      const route = relayRoute({ ...agent.metadata, ...snapshot?.metadata }[NS + "routedTo"]);
+      const routeModel = route?.provider.toLowerCase() === provider.toLowerCase() ? route.model : undefined;
+      const model = snapshot?.model?.trim() || snapshot?.runtimeInfo?.model?.trim() || routeModel
         || defaultModel(await buildCatalog(paseo, healthProber, { cwd: snapshot?.cwd }), provider);
       if (!model) return;
       const cooldown = await store.setCooldown({ provider, model, now, reason: failure.reason,
         detail: redactSecrets(failure.detail), expiresAt: computeCooldownExpiry(failure, settings, now) });
       await store.recordEvent({ kind: "cooldown_recorded", agentId: agent.id, fromKey: cooldown.key,
         reason: failure.reason, toKey: null, replacementAgentId: null, tierId: null });
-      const skipHandoff = disposed || !settings.midflightFailoverEnabled || snapshot?.internal ||
+      const skippedByPolicy = !settings.midflightFailoverEnabled ||
         (agent.parentAgentId && !settings.failoverSubagents) ||
         (agent.background && !settings.failoverBackgroundAgents);
-      if (!skipHandoff) {
-        const cachedSystemPrompt = prompts.get(agent.id);
-        if (cachedSystemPrompt) remember(prompts, agent.id, cachedSystemPrompt);
-        const replacement = await executeMidflightHandoff({
-          ...services, paseo, agent, settings, provider, model, cachedSystemPrompt,
-        });
-        if (replacement && cachedSystemPrompt && !disposed) remember(prompts, replacement, cachedSystemPrompt);
+      let outcomeMessage: string | undefined;
+      if (!disposed && !snapshot?.internal) {
+        if (skippedByPolicy) {
+          if (hasHandoffLineage({ ...agent.metadata, ...snapshot?.metadata })) outcomeMessage = failure.detail;
+        } else {
+          const cachedSystemPrompt = prompts.get(agent.id);
+          if (cachedSystemPrompt) remember(prompts, agent.id, cachedSystemPrompt);
+          const result = await executeMidflightHandoff({
+            ...services, paseo, agent, settings, provider, model, cachedSystemPrompt,
+          });
+          if (result.kind === "handed_off" && cachedSystemPrompt && !disposed) {
+            remember(prompts, result.replacementAgentId, cachedSystemPrompt);
+          }
+          if (result.kind === "exhausted") outcomeMessage = failure.detail || result.reason;
+        }
+      }
+      if (outcomeMessage !== undefined && settings.relaySubagentResultToParent) {
+        try {
+          const latest = (await handle.refresh())?.agent;
+          await tryRelay("exhausted", latest, outcomeMessage, model);
+        } catch (error) {
+          console.warn("[hotswap] Failed to relay exhausted handoff:", redactSecrets(
+            error instanceof Error ? error.message : String(error),
+          ));
+        }
       }
       // A thrown create must remain retryable even though its cooldown is already durable.
       await store.markTurnHandled(dedupKey);
@@ -190,5 +272,6 @@ export function registerHooks(server: Pick<PluginServerContext, "addHook">, serv
     prompts.clear();
     pending.clear();
     processing.clear();
+    relaying.clear();
   };
 }

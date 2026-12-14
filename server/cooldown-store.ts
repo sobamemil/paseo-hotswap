@@ -30,6 +30,10 @@ export interface CooldownStore {
   recordEvent(event: Omit<RoutingEvent, "id" | "at"> & { at?: string }): Promise<RoutingEvent>;
   hasHandledTurn(key: string): boolean;
   markTurnHandled(key: string): Promise<void>;
+  hasRelayedOrigin(originId: string): boolean;
+  markOriginRelayed(originId: string): Promise<boolean>;
+  getHandoffTarget(sourceAgentId: string): string | undefined;
+  recordHandoffTarget(sourceAgentId: string, replacementAgentId: string): void;
   getRevision(): number;
   onChange(listener: (revision: number) => void): () => void;
   pruneExpired(now?: Date): Promise<number>;
@@ -42,10 +46,11 @@ const stateSchema = z.object({
   cooldowns: z.array(CooldownEntrySchema),
   history: z.array(RoutingEventSchema),
   handledTurnIds: z.array(z.string()).default([]),
+  relayedOriginIds: z.array(z.string()).default([]),
 });
 type State = z.infer<typeof stateSchema>;
 function empty(): State {
-  return { revision: 0, cooldowns: [], history: [], handledTurnIds: [] };
+  return { revision: 0, cooldowns: [], history: [], handledTurnIds: [], relayedOriginIds: [] };
 }
 
 export function createCooldownStore(options: { stateDir?: string } = {}): CooldownStore {
@@ -53,6 +58,7 @@ export function createCooldownStore(options: { stateDir?: string } = {}): Cooldo
   const dir = options.stateDir ?? path.join(paseoHome, "plugin-data", PLUGIN_ID);
   const file = path.join(dir, "state.json");
   const listeners = new Set<(revision: number) => void>();
+  const handoffTargets = new Map<string, string>();
   let state = empty();
   let queue = Promise.resolve();
   function enqueue<T>(work: () => Promise<T>): Promise<T> {
@@ -158,6 +164,22 @@ export function createCooldownStore(options: { stateDir?: string } = {}): Cooldo
         if (draft.handledTurnIds.length > 500) draft.handledTurnIds.shift();
         return true;
       }, Boolean);
+    },
+    hasRelayedOrigin: originId => state.relayedOriginIds.includes(originId),
+    markOriginRelayed: originId => change(draft => {
+      if (draft.relayedOriginIds.includes(originId)) return false;
+      draft.relayedOriginIds.push(originId);
+      if (draft.relayedOriginIds.length > 500) draft.relayedOriginIds.shift();
+      return true;
+    }, Boolean),
+    getHandoffTarget: sourceAgentId => handoffTargets.get(sourceAgentId),
+    recordHandoffTarget(sourceAgentId, replacementAgentId) {
+      handoffTargets.delete(sourceAgentId);
+      handoffTargets.set(sourceAgentId, replacementAgentId);
+      if (handoffTargets.size > 500) {
+        const oldest = handoffTargets.keys().next().value;
+        if (oldest !== undefined) handoffTargets.delete(oldest);
+      }
     },
     getRevision: () => state.revision,
     onChange(listener) {

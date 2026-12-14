@@ -69,6 +69,7 @@ export const RoutingEventKindSchema = z.enum([
   "cooldown_recorded",
   "midflight_handoff",
   "midflight_skipped",
+  "handoff_relayed",
   "cooldown_cleared",
 ]);
 

@@ -10,6 +10,7 @@ export const RouterSettingsSchema = z.object({
   preflightEnabled: z.boolean().default(true),
   midflightFailoverEnabled: z.boolean().default(true),
   failoverSubagents: z.boolean().default(false),
+  relaySubagentResultToParent: z.boolean().default(true),
   failoverBackgroundAgents: z.boolean().default(false),
   overloadTriggersFailover: z.boolean().default(true),
   usePaseoUsageApi: z.boolean().default(true),

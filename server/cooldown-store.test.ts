@@ -164,3 +164,21 @@ test("mixed-case keys match, replace and clear both new and persisted cooldowns"
   assert.equal(await store.clearCooldown(" oNE::Model/A "), true);
   assert.equal(store.listActive(now).length, 0);
 });
+
+test("relayed origin IDs persist, deduplicate, evict oldest at 500, and load legacy state", async t => {
+  const { store, file, stateDir } = await fixture(t);
+  await writeFile(file, JSON.stringify({ revision: 1, cooldowns: [], history: [], handledTurnIds: [] }));
+  await store.load();
+  assert.equal(store.hasRelayedOrigin("origin-0"), false);
+  const initial = await Promise.all(Array.from({ length: 8 }, () => store.markOriginRelayed("origin-0")));
+  assert.equal(initial.filter(Boolean).length, 1);
+  for (let i = 1; i < 502; i++) assert.equal(await store.markOriginRelayed(`origin-${i}`), true);
+  assert.equal(await store.markOriginRelayed("origin-501"), false);
+  const reloaded = createCooldownStore({ stateDir });
+  await reloaded.load();
+  assert.equal(reloaded.hasRelayedOrigin("origin-0"), false);
+  assert.equal(reloaded.hasRelayedOrigin("origin-1"), false);
+  assert.equal(reloaded.hasRelayedOrigin("origin-2"), true);
+  assert.equal(reloaded.hasRelayedOrigin("origin-501"), true);
+  assert.equal(JSON.parse(await readFile(file, "utf8")).relayedOriginIds.length, 500);
+});

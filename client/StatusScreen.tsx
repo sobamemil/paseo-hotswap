@@ -17,7 +17,7 @@ import {
 } from "../shared/types";
 import { routerKey, useCatalog, useRouterState } from "./RouterPill";
 import { RouteLine } from "./TimelineNotice";
-import { formatCountdown, friendlyReason, messages } from "./i18n";
+import { formatCountdown, friendlyReason, messages, relayResultTone } from "./i18n";
 
 export { canonicalModelKey } from "../shared/types";
 export { useCatalog } from "./RouterPill";
@@ -336,10 +336,14 @@ function SimulatorPanel({ providers, colors, compact }: { providers: CatalogProv
   );
 }
 
-function eventIcon(kind: RoutingEventKind): { name: string; tone: "muted" | "warning" | "success" | "accent" } {
+function eventIcon(kind: RoutingEventKind, reason: string): { name: string; tone: "muted" | "warning" | "success" | "accent" } {
   if (kind === "preflight_exhausted") return { name: "ShieldAlert", tone: "warning" };
   if (kind === "cooldown_recorded") return { name: "Clock", tone: "warning" };
   if (kind === "cooldown_cleared") return { name: "CheckCircle2", tone: "success" };
+  if (kind === "handoff_relayed") {
+    const tone = relayResultTone(reason);
+    return { name: tone === "warning" ? "ShieldAlert" : "CheckCircle2", tone };
+  }
   if (kind === "midflight_skipped") return { name: "SkipForward", tone: "muted" };
   return { name: "Shuffle", tone: "accent" };
 }
@@ -1025,7 +1029,7 @@ export function RouterStatusScreen({ host, layout, theme, navigation, openSettin
           )}
           {history.map((event, index) => {
             const target = event.replacementAgentId || event.agentId;
-            const icon = eventIcon(event.kind);
+            const icon = eventIcon(event.kind, event.reason);
             const iconColor = icon.tone === "warning" ? colors.statusWarning :
               icon.tone === "success" ? colors.statusSuccess :
                 icon.tone === "accent" ? colors.accent : colors.foregroundMuted;
@@ -1054,7 +1058,7 @@ export function RouterStatusScreen({ host, layout, theme, navigation, openSettin
                 </View>
                 <RouteLine from={event.fromKey} to={event.toKey} providers={providers} colors={colors} compact={layout.compact} />
                 {!!event.reason && (
-                  <Text style={{ fontSize: 12, color: colors.foregroundMuted }}>{friendlyReason(event.reason, t)}</Text>
+                  <Text style={{ fontSize: 12, color: colors.foregroundMuted }}>{friendlyReason(event.reason, t, event.kind)}</Text>
                 )}
                 {!!target && navigation?.openAgent && (
                   <Pressable accessibilityRole="button" accessibilityLabel={t("screen.chat")}

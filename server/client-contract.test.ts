@@ -65,3 +65,35 @@ test("i18n en and ko include per-window labels and tooltip hints", async () => {
     assert.ok(t.model.healthUrlHint);
   }
 });
+
+test("relay-back UI labels have EN/KO parity and use plain punctuation", async () => {
+  const { friendlyReason, messages, relayResultTone } = await import("../client/i18n.js");
+  const paths = (value: unknown, prefix = ""): string[] =>
+    typeof value === "string" ? [prefix] : Object.entries(value as Record<string, unknown>)
+      .flatMap(([key, child]) => paths(child, prefix ? prefix + "." + key : key));
+  assert.deepEqual(paths(messages.resources.ko).sort(), paths(messages.resources.en).sort());
+  for (const locale of ["en", "ko"] as const) {
+    const strings = messages.resources[locale] as typeof messages.resources.en;
+    for (const [state, key, tone] of [
+      ["completed", "relayCompleted", "success"],
+      ["failed", "relayFailed", "warning"],
+      ["exhausted", "relayExhausted", "warning"],
+    ] as const) {
+      const translated = friendlyReason(state, id => {
+        assert.equal(id, "detail." + key);
+        return strings.detail[key];
+      }, "handoff_relayed");
+      assert.notEqual(translated, state);
+      assert.equal(relayResultTone(state), tone);
+      assert.doesNotMatch(translated, /[—;~]/u);
+    }
+    for (const label of [
+      strings.settings.relaySubagentResultToParent,
+      strings.settings.relaySubagentResultToParentHint,
+      strings.event.handoff_relayed,
+    ]) {
+      assert.ok(label.trim());
+      assert.doesNotMatch(label, /[—;~]|<\/?(?:del|s)>/u);
+    }
+  }
+});

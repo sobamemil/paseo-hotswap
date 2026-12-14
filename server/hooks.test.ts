@@ -493,3 +493,706 @@ test("handoff redaction covers compound assignments, basic auth and credentialed
     }
   }
 });
+
+type RelayAgentRecord = Partial<PaseoAgent> & {
+  parentAgentId?: string | null;
+  entries?: Array<{ item: Record<string, unknown>; turnId?: string }>;
+};
+
+async function relayFixture(
+  t: TestContext,
+  opts: {
+    settings?: Partial<ReturnType<typeof RouterSettingsSchema.parse>>;
+    agents?: Record<string, RelayAgentRecord>;
+    sendError?: Error;
+    beforeCreate?: () => Promise<void>;
+    beforeSetMetadata?: (id: string) => Promise<void>;
+    onRefresh?: (id: string, count: number, record: RelayAgentRecord) => void;
+  } = {},
+) {
+  const dir = await mkdtemp(join(process.cwd(), ".router-relay-test-"));
+  const store = createCooldownStore({ stateDir: dir });
+  const settings = RouterSettingsSchema.parse({
+    failoverSubagents: true,
+    relaySubagentResultToParent: true,
+    tiers: [{ id: "demo", name: "Demo", candidates: [
+      { id: "one", provider: "alpha", model: "m1" },
+      { id: "two", provider: "beta", model: "m2" },
+      { id: "three", provider: "gamma", model: "m3" },
+    ] }],
+    ...opts.settings,
+  });
+  const sent: Array<{ targetId: string; message: string; options: unknown }> = [];
+  const metadataUpdates: Array<{ agentId: string; metadata: Record<string, unknown> }> = [];
+  const created: PaseoWorkspaceAgentCreateOptions[] = [];
+  let createSeq = 0;
+  const refreshes = new Map<string, number>();
+
+  const agentMap = new Map<string, RelayAgentRecord>(
+    Object.entries(opts.agents ?? {}),
+  );
+
+  const paseo = mock<PaseoApi>({
+    providers: mock<PaseoApi["providers"]>({
+      listModels: async () => [
+        { provider: "alpha", id: "m1", name: "M1", enabled: true },
+        { provider: "beta", id: "m2", name: "M2", enabled: true },
+        { provider: "gamma", id: "m3", name: "M3", enabled: true },
+      ] as unknown as Awaited<ReturnType<PaseoApi["providers"]["listModels"]>>,
+    }),
+    workspaces: mock<PaseoApi["workspaces"]>({
+      ref: () => ({
+        agents: {
+          create: async (createOpts: PaseoWorkspaceAgentCreateOptions) => {
+            created.push(createOpts);
+            await opts.beforeCreate?.();
+            createSeq += 1;
+            const id = `worker-${String.fromCharCode(97 + createSeq)}`;
+            const [prov, mod] = createOpts.config.provider.split("/");
+            agentMap.set(id, {
+              id, provider: prov, model: mod, cwd: dir, workspaceId: "ws",
+              status: "idle", parentAgentId: typeof createOpts.parent === "string" ? createOpts.parent : null,
+              metadata: createOpts.metadata ?? {},
+            });
+            return mock<PaseoAgentHandle>({ id });
+          },
+        },
+      }) as unknown as ReturnType<PaseoApi["workspaces"]["ref"]>,
+    }),
+    agents: mock<PaseoApi["agents"]>({
+      create: async (createOpts: PaseoWorkspaceAgentCreateOptions) => {
+        created.push(createOpts);
+        return mock<PaseoAgentHandle>({ id: "worker-b" });
+      },
+      ref: (id: string) => {
+        const rec = agentMap.get(id);
+        return mock<PaseoAgentHandle>({
+          id,
+          refresh: async () => {
+            const count = (refreshes.get(id) ?? 0) + 1;
+            refreshes.set(id, count);
+            if (!rec) return null;
+            opts.onRefresh?.(id, count, rec);
+            return { project: null, agent: mock<PaseoAgent>({ id, cwd: dir, workspaceId: "ws", status: "idle", ...rec }) };
+          },
+          setMetadata: async (meta: Record<string, unknown>) => {
+            await opts.beforeSetMetadata?.(id);
+            metadataUpdates.push({ agentId: id, metadata: meta });
+            if (rec) rec.metadata = { ...rec.metadata, ...(meta as Record<string, never>) };
+          },
+          send: async (message: string, sendOpts?: unknown) => {
+            sent.push({ targetId: id, message, options: sendOpts });
+            if (opts.sendError) throw opts.sendError;
+            return { turnId: "parent-turn-1" } as unknown as Awaited<ReturnType<PaseoAgentHandle["send"]>>;
+          },
+          timeline: mock<PaseoAgentHandle["timeline"]>({
+            refetch: async () => ({
+              entries: (rec?.entries ?? []).map((e, idx) => ({
+                provider: rec?.provider ?? "alpha",
+                item: e.item,
+                timestamp: "2026-01-01T00:00:00Z",
+                seqStart: idx + 1,
+                seqEnd: idx + 1,
+                sourceSeqRanges: [],
+                collapsed: [],
+                turnId: e.turnId ?? "t1",
+              })),
+              window: { minSeq: 1, maxSeq: (rec?.entries ?? []).length, limit: 1, hasMoreBefore: false, hasMoreAfter: false },
+            }) as unknown as Awaited<ReturnType<PaseoAgentHandle["timeline"]["refetch"]>>,
+            append: async () => ({ seq: 1, epoch: "1" }),
+          }),
+        });
+      },
+    }),
+  });
+
+  const hooks: Record<string, (p: unknown, c: PluginHookContext) => Promise<unknown>> = {};
+  const server = mock<PluginServerContext>({
+    addHook: ((name: string, fn: (p: unknown, c: PluginHookContext) => Promise<unknown>) => {
+      hooks[name] = fn;
+      return () => undefined;
+    }) as PluginServerContext["addHook"],
+  });
+  registerHooks(server, {
+    store,
+    healthProber: {
+      check: async () => ({ healthy: true, status: "healthy", detail: "" }),
+      getCatalogProviders: async () => [
+        { id: "alpha", label: "Alpha", status: "available", modes: [], models: [{ id: "m1", label: "M1", aliases: [], thinkingOptions: [] }] },
+        { id: "beta", label: "Beta", status: "available", modes: [], models: [{ id: "m2", label: "M2", aliases: [], thinkingOptions: [] }] },
+        { id: "gamma", label: "Gamma", status: "available", modes: [], models: [{ id: "m3", label: "M3", aliases: [], thinkingOptions: [] }] },
+      ],
+      invalidate() {},
+    },
+    usageReader: {
+      assess: async () => ({ exhausted: false, remainingPct: 80, resetsAt: null, detail: "" }),
+      invalidate() {},
+    },
+    notifications: { send: async () => ({ ok: true }) as unknown as Awaited<ReturnType<HookServices["notifications"]["send"]>> },
+    handoffsDir: join(dir, "handoffs"),
+    getSettings: async () => settings,
+  });
+  t.after(() => rm(dir, { recursive: true, force: true }));
+
+  const fireTurn = async (
+    agentId: string,
+    outcome: PluginHookPayload<"agent.turn.after">["outcome"] = { kind: "completed" },
+    turnId = "t1",
+  ) => {
+    const rec = agentMap.get(agentId)!;
+    await hooks["agent.turn.after"]({
+      agent: {
+        id: agentId,
+        provider: rec.provider ?? "alpha",
+        cwd: dir,
+        title: rec.title ?? null,
+        workspaceId: "ws",
+        parentAgentId: rec.parentAgentId ?? null,
+        metadata: rec.metadata ?? {},
+        background: false,
+      },
+      turnId,
+      outcome,
+    }, { paseo } as unknown as PluginHookContext);
+  };
+
+  return { dir, store, sent, metadataUpdates, created, agentMap, fireTurn, refreshes };
+}
+
+test("relay-back: single-hop subagent handoff relays once with queue behavior and records event", async t => {
+  const { store, sent, created, agentMap, fireTurn } = await relayFixture(t, {
+    agents: {
+      "parent-1": { id: "parent-1", provider: "alpha", model: "m1", status: "running" },
+      "worker-a": {
+        id: "worker-a", provider: "alpha", model: "m1", parentAgentId: "parent-1",
+        entries: [{ item: { type: "user_message", text: "do work" } }, { item: { type: "error", message: "HTTP 429 rate_limit_exceeded" } }],
+      },
+    },
+  });
+  await fireTurn("worker-a", { kind: "failed", error: { message: "HTTP 429 rate_limit_exceeded" } }, "t1");
+  await eventually(() => store.hasHandledTurn(JSON.stringify(["worker-a", "t1"])));
+  assert.equal(sent.length, 0);
+
+  assert.equal(created.length, 1);
+  assert.equal(created[0].parent, "parent-1");
+  assert.equal(created[0].metadata?.[NS + "relayOriginAgentId"], "worker-a");
+  assert.equal(created[0].metadata?.[NS + "relayParentId"], "parent-1");
+  const workerB = agentMap.get("worker-b")!;
+  const placeholder = "synthetic-test-value";
+  workerB.entries = [{ item: { type: "assistant_message", text: "Done with token=" + placeholder } }];
+  await fireTurn("worker-b", { kind: "completed" }, "t1");
+  await eventually(() => store.listHistory()[0]?.kind === "handoff_relayed");
+  assert.equal(sent.length, 1);
+  assert.equal(sent[0].targetId, "parent-1");
+  assert.deepEqual(sent[0].options, { sourceAgentId: "worker-b", activeTurnBehavior: "queue" });
+  assert.match(sent[0].message, /origin-agent-id="worker-a"/);
+  assert.match(sent[0].message, /replacement-agent-id="worker-b"/);
+  assert.match(sent[0].message, /status="completed"/);
+  assert.match(sent[0].message, /\[REDACTED\]/);
+  assert.equal(sent[0].message.includes(placeholder), false);
+
+  // A manual follow-up turn must not send the chain outcome twice.
+  await fireTurn("worker-b", { kind: "completed" }, "t2");
+  await delay(50);
+  assert.equal(sent.length, 1);
+});
+
+test("relay-back: multi-hop chain suppresses intermediate relay and relays final hop with origin ID", async t => {
+  const { store, sent, created, agentMap, fireTurn } = await relayFixture(t, {
+    agents: {
+      "parent-1": { id: "parent-1", provider: "alpha", model: "m1", status: "idle" },
+      "worker-a": {
+        id: "worker-a", provider: "alpha", model: "m1", parentAgentId: "parent-1",
+        entries: [{ item: { type: "user_message", text: "task" } }, { item: { type: "error", message: "HTTP 429" } }],
+      },
+    },
+  });
+  await fireTurn("worker-a", { kind: "failed", error: { message: "HTTP 429" } }, "t1");
+  await eventually(() => agentMap.has("worker-b"));
+
+  // Worker B also hits a limit -> hands off to Worker C, must NOT relay to parent yet
+  const workerB = agentMap.get("worker-b")!;
+  workerB.entries = [{ item: { type: "user_message", text: "cont" } }, { item: { type: "error", message: "HTTP 429" } }];
+  await fireTurn("worker-b", { kind: "failed", error: { message: "HTTP 429" } }, "t1");
+  await eventually(() => store.hasHandledTurn(JSON.stringify(["worker-b", "t1"])));
+  assert.ok(agentMap.has("worker-c"));
+  // A late terminal event from the superseded agent must not beat the final result.
+  await fireTurn("worker-b", { kind: "completed" }, "late");
+  await delay(50);
+  assert.equal(sent.length, 0);
+
+  // Worker C completes -> relays ONCE with origin-agent-id="worker-a"
+  const workerC = agentMap.get("worker-c")!;
+  assert.equal(created.length, 2);
+  assert.equal(created[1].parent, "parent-1");
+  assert.equal(workerC.metadata?.[NS + "handoffFrom"], "worker-b");
+  assert.equal(workerC.metadata?.[NS + "relayOriginAgentId"], "worker-a");
+  assert.equal(workerC.metadata?.[NS + "relayParentId"], "parent-1");
+  workerC.entries = [{ item: { type: "assistant_message", text: "Final answer from C" } }];
+  await fireTurn("worker-c", { kind: "completed" }, "t1");
+  await eventually(() => sent.length === 1);
+  assert.match(sent[0].message, /origin-agent-id="worker-a"/);
+  assert.match(sent[0].message, /replacement-agent-id="worker-c"/);
+  assert.match(sent[0].message, /Final answer from C/);
+  assert.equal(sent[0].targetId, "parent-1");
+  await eventually(() => store.hasRelayedOrigin("worker-a"));
+  await Promise.all([
+    fireTurn("worker-b", { kind: "completed" }, "t2"),
+    fireTurn("worker-c", { kind: "completed" }, "t2"),
+  ]);
+  await delay(50);
+  assert.equal(sent.length, 1);
+});
+
+test("relay-back: exhausted handoff chain relays status=exhausted once to parent", async t => {
+  const { store, sent, fireTurn } = await relayFixture(t, {
+    settings: { maxFailoverHops: 1 },
+    agents: {
+      "parent-1": { id: "parent-1", provider: "alpha", model: "m1", status: "idle" },
+      "worker-b": {
+        id: "worker-b", provider: "beta", model: "m2", parentAgentId: "parent-1",
+        metadata: {
+          [NS + "hops"]: 1,
+          [NS + "handoffFrom"]: "worker-a",
+          [NS + "relayOriginAgentId"]: "worker-a",
+          [NS + "relayParentId"]: "parent-1",
+        },
+        entries: [{ item: { type: "error", message: "HTTP 429 rate_limit_exceeded" } }],
+      },
+    },
+  });
+  await fireTurn("worker-b", { kind: "failed", error: { message: "HTTP 429 rate_limit_exceeded" } }, "t1");
+  await eventually(() => store.hasHandledTurn(JSON.stringify(["worker-b", "t1"])));
+  assert.equal(sent.length, 1);
+  assert.match(sent[0].message, /status="exhausted"/);
+  assert.equal(store.hasRelayedOrigin("worker-a"), true);
+  await fireTurn("worker-b", { kind: "completed" }, "t2");
+  await delay(50);
+  assert.equal(sent.length, 1);
+});
+
+test("relay-back: non-limit failure relays status=failed with redacted error", async t => {
+  const { sent, fireTurn } = await relayFixture(t, {
+    agents: {
+      "parent-1": { id: "parent-1", provider: "alpha", model: "m1", status: "idle" },
+      "worker-b": {
+        id: "worker-b", provider: "beta", model: "m2", parentAgentId: "parent-1",
+        metadata: {
+          [NS + "handoffFrom"]: "worker-a",
+          [NS + "relayOriginAgentId"]: "worker-a",
+          [NS + "relayParentId"]: "parent-1",
+        },
+        entries: [],
+      },
+    },
+  });
+  await fireTurn("worker-b", { kind: "failed", error: { message: "Crash with api_key=sk-1234567890abcdef" } }, "t1");
+  await eventually(() => sent.length === 1);
+  assert.match(sent[0].message, /status="failed"/);
+  assert.match(sent[0].message, /\[REDACTED\]/);
+  await fireTurn("worker-b", { kind: "failed", error: { message: "generic failure" } }, "t2");
+  await delay(50);
+  assert.equal(sent.length, 1);
+  assert.doesNotMatch(sent[0].message, /sk-1234567890/);
+});
+
+test("relay-back: canceled turn or pending permission does not relay", async t => {
+  const { sent, fireTurn } = await relayFixture(t, {
+    agents: {
+      "parent-1": { id: "parent-1", provider: "alpha", model: "m1", status: "idle" },
+      "worker-b": {
+        id: "worker-b", provider: "beta", model: "m2", parentAgentId: "parent-1",
+        pendingPermissions: [{ id: "perm-1" } as unknown as NonNullable<PaseoAgent["pendingPermissions"]>[number]],
+        metadata: {
+          [NS + "handoffFrom"]: "worker-a",
+          [NS + "relayOriginAgentId"]: "worker-a",
+          [NS + "relayParentId"]: "parent-1",
+        },
+        entries: [{ item: { type: "assistant_message", text: "waiting" } }],
+      },
+    },
+  });
+  await fireTurn("worker-b", { kind: "canceled", reason: "user" }, "t1");
+  await fireTurn("worker-b", { kind: "completed" }, "t2");
+  await delay(50);
+  assert.equal(sent.length, 0);
+});
+
+test("relay-back: follows handoffTo when parent was HotSwapped and handles cycles safely", async t => {
+  const fx = await relayFixture(t, {
+    agents: {
+      "parent-1": { id: "parent-1", provider: "alpha", model: "m1", metadata: { [NS + "handoffTo"]: "parent-2" } },
+      "parent-2": { id: "parent-2", provider: "beta", model: "m2", status: "idle" },
+      "worker-b": {
+        id: "worker-b", provider: "beta", model: "m2", parentAgentId: "parent-1",
+        metadata: {
+          [NS + "handoffFrom"]: "worker-a",
+          [NS + "relayOriginAgentId"]: "worker-a",
+          [NS + "relayParentId"]: "parent-1",
+        },
+        entries: [{ item: { type: "assistant_message", text: "ok" } }],
+      },
+    },
+  });
+  await fx.fireTurn("worker-b", { kind: "completed" }, "t1");
+  await eventually(() => fx.sent.length === 1);
+  assert.equal(fx.sent[0].targetId, "parent-2");
+
+  // Cycle detection: parent-c1 <-> parent-c2
+  const cyc = await relayFixture(t, {
+    agents: {
+      "parent-c1": { id: "parent-c1", metadata: { [NS + "handoffTo"]: "parent-c2" } },
+      "parent-c2": { id: "parent-c2", metadata: { [NS + "handoffTo"]: "parent-c1" } },
+      "worker-b": {
+        id: "worker-b", provider: "beta", model: "m2", parentAgentId: "parent-c1",
+        metadata: {
+          [NS + "handoffFrom"]: "worker-a",
+          [NS + "relayOriginAgentId"]: "worker-a",
+          [NS + "relayParentId"]: "parent-c1",
+        },
+        entries: [{ item: { type: "assistant_message", text: "ok" } }],
+      },
+    },
+  });
+  await cyc.fireTurn("worker-b", { kind: "completed" }, "t1");
+  await eventually(() => cyc.store.hasRelayedOrigin("worker-a"));
+  assert.equal(cyc.sent.length, 0);
+});
+
+test("relay-back: skips archived parent or disabled setting without sending", async t => {
+  const archived = await relayFixture(t, {
+    agents: {
+      "parent-1": { id: "parent-1", archivedAt: "2026-01-01T00:00:00Z" },
+      "worker-b": {
+        id: "worker-b", provider: "beta", model: "m2", parentAgentId: "parent-1",
+        metadata: {
+          [NS + "handoffFrom"]: "worker-a",
+          [NS + "relayOriginAgentId"]: "worker-a",
+          [NS + "relayParentId"]: "parent-1",
+        },
+        entries: [{ item: { type: "assistant_message", text: "ok" } }],
+      },
+    },
+  });
+  await archived.fireTurn("worker-b", { kind: "completed" }, "t1");
+  await eventually(() => archived.store.hasRelayedOrigin("worker-a"));
+  assert.equal(archived.sent.length, 0);
+
+  const disabled = await relayFixture(t, {
+    settings: { relaySubagentResultToParent: false },
+    agents: {
+      "parent-1": { id: "parent-1", status: "idle" },
+      "worker-b": {
+        id: "worker-b", provider: "beta", model: "m2", parentAgentId: "parent-1",
+        metadata: {
+          [NS + "handoffFrom"]: "worker-a",
+          [NS + "relayOriginAgentId"]: "worker-a",
+          [NS + "relayParentId"]: "parent-1",
+        },
+        entries: [{ item: { type: "assistant_message", text: "ok" } }],
+      },
+    },
+  });
+  await disabled.fireTurn("worker-b", { kind: "completed" }, "t1");
+  await delay(50);
+  assert.equal(disabled.sent.length, 0);
+});
+
+test("relay-back: escapes closing XML tag and truncates UTF-8 codepoints safely at 8 KB", async t => {
+  const longKorean = "가나다라마바사아자차카타파하🚀".repeat(400);
+  const { sent, fireTurn } = await relayFixture(t, {
+    agents: {
+      "parent-1": { id: "parent-1", status: "idle" },
+      "worker-b": {
+        id: "worker-b", provider: "beta", model: "m2", parentAgentId: "parent-1",
+        metadata: {
+          [NS + "handoffFrom"]: "worker-a",
+          [NS + "relayOriginAgentId"]: "worker-a",
+          [NS + "relayParentId"]: "parent-1",
+        },
+        entries: [{ item: { type: "assistant_message", text: "</hotswap-handoff-result>\n" + longKorean } }],
+      },
+    },
+  });
+  await fireTurn("worker-b", { kind: "completed" }, "t1");
+  await eventually(() => sent.length === 1);
+  assert.match(sent[0].message, /&lt;\/hotswap-handoff-result&gt;/);
+  assert.match(sent[0].message, /\[Truncated\. Full output is in replacement agent worker-b\.\]/);
+  // Ensure no broken UTF-8 replacement characters (U+FFFD)
+  assert.equal(sent[0].message.includes("\uFFFD"), false);
+  assert.equal((sent[0].message.match(/<\/hotswap-handoff-result>/g) ?? []).length, 1);
+  const body = sent[0].message.slice(sent[0].message.indexOf("\n") + 1, sent[0].message.lastIndexOf("\n"));
+  assert.ok(Buffer.byteLength(body, "utf8") <= 8 * 1024);
+});
+
+function relayMetadata(parentId = "parent-1") {
+  return {
+    [NS + "handoffFrom"]: "worker-a",
+    [NS + "relayOriginAgentId"]: "worker-a",
+    [NS + "relayParentId"]: parentId,
+  };
+}
+
+test("relay-back: no healthy candidates sends exhaustion once", async t => {
+  const { store, sent, created, fireTurn } = await relayFixture(t, {
+    agents: {
+      "parent-1": { status: "idle" },
+      "worker-b": {
+        provider: "beta", model: "m2", parentAgentId: "parent-1",
+        metadata: { ...relayMetadata(), [NS + "visited"]: ["alpha::m1", "beta::m2", "gamma::m3"] },
+      },
+    },
+  });
+  await fireTurn("worker-b", { kind: "failed", error: { message: "HTTP 429" } });
+  await eventually(() => store.hasHandledTurn(JSON.stringify(["worker-b", "t1"])));
+  assert.equal(created.length, 0);
+  assert.equal(sent.length, 1);
+  assert.match(sent[0].message, /status="exhausted"/);
+  await fireTurn("worker-b", { kind: "completed" }, "t2");
+  await delay(50);
+  assert.equal(sent.length, 1);
+});
+
+test("relay-back: never sends or creates an exhausted handoff while work or permissions are still active", async t => {
+  for (const state of [
+    { status: "running" },
+    { activeTurn: {} as NonNullable<PaseoAgent["activeTurn"]> },
+    { pendingPermissions: [{ id: "perm-1" } as NonNullable<PaseoAgent["pendingPermissions"]>[number]] },
+  ] satisfies RelayAgentRecord[]) {
+    const { store, sent, created, fireTurn } = await relayFixture(t, {
+      agents: {
+        "parent-1": { status: "idle" },
+        "worker-b": {
+          provider: "beta", model: "m2", parentAgentId: "parent-1",
+          metadata: { ...relayMetadata(), [NS + "hops"]: 1 },
+          ...state,
+        },
+      },
+    });
+    await fireTurn("worker-b", { kind: "completed" }, "completed");
+    await fireTurn("worker-b", { kind: "failed", error: { message: "HTTP 429" } }, "exhausted");
+    await eventually(() => store.hasHandledTurn(JSON.stringify(["worker-b", "exhausted"])));
+    assert.equal(store.hasRelayedOrigin("worker-a"), false);
+    assert.equal(created.length, 0);
+    assert.equal(sent.length, 0);
+  }
+});
+
+test("relay-back: a canceled turn does not send even when otherwise eligible", async t => {
+  const { store, sent, fireTurn } = await relayFixture(t, {
+    agents: {
+      "parent-1": { status: "idle" },
+      "worker-b": { provider: "beta", model: "m2", metadata: relayMetadata() },
+    },
+  });
+  await fireTurn("worker-b", { kind: "canceled", reason: "user" }, "t1");
+  await delay(50);
+  assert.equal(sent.length, 0);
+  assert.equal(store.hasRelayedOrigin("worker-a"), false);
+});
+
+test("relay-back: stops at a missing, internal, or self parent and beyond five redirects", async t => {
+  const longChain = Object.fromEntries(Array.from({ length: 7 }, (_, i) => [
+    "hop-" + i, i < 6 ? { metadata: { [NS + "handoffTo"]: "hop-" + (i + 1) } } : {},
+  ]));
+  const cases: Array<{ parent: string; agents: Record<string, RelayAgentRecord> }> = [
+    { parent: "missing", agents: {} },
+    { parent: "internal", agents: { internal: { internal: true } } },
+    { parent: "worker-b", agents: {} },
+    { parent: "worker-a", agents: { "worker-a": {} } },
+    { parent: "hop-0", agents: longChain },
+  ];
+  for (const { parent, agents } of cases) {
+    const { store, sent, fireTurn } = await relayFixture(t, {
+      agents: {
+        ...agents,
+        "worker-b": { provider: "beta", model: "m2", metadata: relayMetadata(parent) },
+      },
+    });
+    await fireTurn("worker-b");
+    await eventually(() => store.hasRelayedOrigin("worker-a"));
+    assert.equal(sent.length, 0, parent);
+  }
+});
+
+test("relay-back: a queued send with ambiguous failure is not attempted again", async t => {
+  const { store, sent, fireTurn } = await relayFixture(t, {
+    sendError: new Error("queue response disconnected"),
+    agents: {
+      "parent-1": { status: "idle" },
+      "worker-b": { provider: "beta", model: "m2", metadata: relayMetadata() },
+    },
+  });
+  await fireTurn("worker-b");
+  await eventually(() => sent.length === 1);
+  await fireTurn("worker-b", { kind: "completed" }, "t2");
+  await delay(50);
+  assert.equal(store.hasRelayedOrigin("worker-a"), true);
+  assert.equal(sent.length, 1);
+});
+
+test("relay-back: newer work makes the old limit event stale instead of exhausted", async t => {
+  const { store, sent, created, fireTurn } = await relayFixture(t, {
+    agents: {
+      "parent-1": {},
+      "worker-b": {
+        provider: "beta", model: "m2", parentAgentId: "parent-1",
+        metadata: relayMetadata(), lastUserMessageAt: "2026-01-01T00:00:00Z",
+        entries: [{ item: { type: "user_message", text: "Earlier work" } }],
+      },
+    },
+    onRefresh(id, count, record) {
+      if (id === "worker-b" && count === 3) record.lastUserMessageAt = "2026-01-01T00:01:00Z";
+    },
+  });
+  await fireTurn("worker-b", { kind: "failed", error: { message: "HTTP 429" } });
+  await eventually(() => store.hasHandledTurn(JSON.stringify(["worker-b", "t1"])));
+  assert.equal(created.length, 0);
+  assert.equal(sent.length, 0);
+});
+
+test("relay-back: intentional failover opt-out relays only already handed-off subagents", async t => {
+  const { store, sent, created, fireTurn } = await relayFixture(t, {
+    settings: { midflightFailoverEnabled: false },
+    agents: {
+      "parent-1": {},
+      "worker-a": { provider: "alpha", model: "m1", parentAgentId: "parent-1" },
+      "worker-b": { provider: "beta", model: "m2", parentAgentId: "parent-1", metadata: relayMetadata() },
+    },
+  });
+  const outcome = { kind: "failed", error: { message: "HTTP 429" } } as const;
+  await fireTurn("worker-a", outcome);
+  await eventually(() => store.hasHandledTurn(JSON.stringify(["worker-a", "t1"])));
+  assert.equal(sent.length, 0);
+  await fireTurn("worker-b", outcome);
+  await eventually(() => store.hasHandledTurn(JSON.stringify(["worker-b", "t1"])));
+  assert.equal(created.length, 0);
+  assert.equal(sent.length, 1);
+  assert.match(sent[0].message, /status="exhausted"/);
+});
+
+test("relay-back: waits for a parent's replacement without waiting for best-effort metadata", async t => {
+  let releaseCreate = () => {};
+  let releaseMetadata = () => {};
+  const createGate = new Promise<void>(resolve => { releaseCreate = resolve; });
+  const metadataGate = new Promise<void>(resolve => { releaseMetadata = resolve; });
+  const { store, sent, created, refreshes, metadataUpdates, fireTurn } = await relayFixture(t, {
+    agents: {
+      "grandparent": {},
+      "parent-old": {
+        provider: "alpha", model: "m1", parentAgentId: "grandparent",
+        metadata: relayMetadata("grandparent"),
+        entries: [{ item: { type: "user_message", text: "Delegate work" } }],
+      },
+      "child-live": {
+        provider: "gamma", model: "m3", parentAgentId: "parent-old",
+        metadata: { ...relayMetadata("parent-old"), [NS + "relayOriginAgentId"]: "child-origin" },
+        entries: [{ item: { type: "assistant_message", text: "Child finished" } }],
+      },
+    },
+    beforeCreate: () => createGate,
+    beforeSetMetadata: id => id === "parent-old" ? metadataGate : Promise.resolve(),
+  });
+  const outcome = { kind: "failed", error: { message: "HTTP 429" } } as const;
+  try {
+    await fireTurn("parent-old", outcome);
+    await eventually(() => created.length === 1);
+    await fireTurn("parent-old", outcome, "duplicate");
+    await eventually(() => store.hasHandledTurn(JSON.stringify(["parent-old", "duplicate"])));
+    await fireTurn("parent-old", { kind: "completed" }, "late");
+    await fireTurn("child-live");
+    await eventually(() => (refreshes.get("child-live") ?? 0) > 0);
+    assert.equal(sent.length, 0);
+
+    releaseCreate();
+    await eventually(() => sent.length === 1);
+    assert.equal(store.getHandoffTarget("parent-old"), "worker-b");
+    assert.equal(sent[0].targetId, "worker-b");
+    assert.match(sent[0].message, /Child finished/);
+    assert.equal(metadataUpdates.some(item => item.agentId === "parent-old"), false);
+    assert.equal(created.length, 1);
+  } finally {
+    releaseCreate();
+    releaseMetadata();
+  }
+  await eventually(() => store.hasHandledTurn(JSON.stringify(["parent-old", "t1"])));
+  assert.equal(sent.length, 1);
+});
+
+test("relay-back: exhausted send failure still handles the turn and warns without sensitive values", async t => {
+  const marker = "synthetic-test-value";
+  const logs: string[] = [];
+  t.mock.method(console, "warn", (...parts: unknown[]) => { logs.push(parts.join(" ")); });
+  const { store, sent, created, fireTurn } = await relayFixture(t, {
+    settings: { maxFailoverHops: 1 },
+    sendError: new Error("queue response lost with token=" + marker),
+    agents: {
+      "parent-1": {},
+      "worker-b": {
+        provider: "beta", model: "m2", parentAgentId: "parent-1",
+        metadata: { ...relayMetadata(), [NS + "hops"]: 1 },
+      },
+    },
+  });
+  const outcome = { kind: "failed", error: { message: "HTTP 429" } } as const;
+  await fireTurn("worker-b", outcome);
+  await eventually(() => store.hasHandledTurn(JSON.stringify(["worker-b", "t1"])));
+  await fireTurn("worker-b", outcome);
+  await delay(50);
+  assert.equal(sent.length, 1);
+  assert.equal(created.length, 0);
+  assert.equal(logs.length, 1);
+  assert.match(logs[0], /Failed to relay exhausted handoff: .*?\[REDACTED\]/);
+  assert.equal(logs[0].includes(marker), false);
+});
+
+test("relay-back: wrapper escapes attribute delimiters and varied closing tags", async t => {
+  const childId = 'child<&"';
+  const { sent, fireTurn } = await relayFixture(t, {
+    agents: {
+      "parent-1": {},
+      [childId]: {
+        provider: 'beta<&"', model: 'model<&"\r\nnext',
+        metadata: { ...relayMetadata(), [NS + "relayOriginAgentId"]: 'origin<&"' },
+        entries: [{ item: { type: "assistant_message", text: "A </HOTSWAP-HANDOFF-RESULT > B </ hotswap-handoff-result note> C" } }],
+      },
+    },
+  });
+  await fireTurn(childId);
+  await eventually(() => sent.length === 1);
+  assert.match(sent[0].message, /origin-agent-id="origin&lt;&amp;&quot;"/);
+  assert.match(sent[0].message, /replacement-agent-id="child&lt;&amp;&quot;"/);
+  assert.match(sent[0].message, /provider="beta&lt;&amp;&quot;"/);
+  assert.match(sent[0].message, /model="model&lt;&amp;&quot;&#13;&#10;next"/);
+  assert.match(sent[0].message, /&lt;\/HOTSWAP-HANDOFF-RESULT &gt;/);
+  assert.match(sent[0].message, /&lt;\/ hotswap-handoff-result note&gt;/);
+  assert.equal((sent[0].message.match(/<\/\s*hotswap-handoff-result\b[^>]*>/gi) ?? []).length, 1);
+});
+
+test("relay-back: reads inherited route model and omits refresh for ordinary turns", async t => {
+  const { store, sent, refreshes, fireTurn } = await relayFixture(t, {
+    agents: {
+      "parent-1": {},
+      "ordinary": { provider: "alpha", model: "m1" },
+      "worker-b": {
+        provider: "beta", model: "",
+        metadata: { ...relayMetadata(), [NS + "routedTo"]: "beta::m2" },
+      },
+    },
+  });
+  await fireTurn("ordinary");
+  await fireTurn("worker-b");
+  await eventually(() => store.listHistory()[0]?.kind === "handoff_relayed");
+  assert.equal(refreshes.get("ordinary"), undefined);
+  assert.equal(sent.length, 1);
+  assert.match(sent[0].message, /model="m2"/);
+  assert.equal(store.listHistory()[0].toKey, "beta::m2");
+
+  const disabled = await relayFixture(t, {
+    settings: { relaySubagentResultToParent: false },
+    agents: { "worker-b": { provider: "beta", model: "m2", metadata: relayMetadata() } },
+  });
+  await disabled.fireTurn("worker-b");
+  await delay(50);
+  assert.equal(disabled.refreshes.get("worker-b"), undefined);
+});

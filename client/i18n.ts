@@ -1,4 +1,5 @@
 import { defineTranslations } from "@getpaseo/plugin/client";
+import type { RoutingEventKind } from "../shared/types";
 
 export const messages = defineTranslations({
   resources: {
@@ -24,6 +25,8 @@ export const messages = defineTranslations({
         useLocalHealthProbesHint: "Check local server health URLs before picking a local model.",
         failoverSubagents: "Allow subagent handoffs",
         failoverSubagentsHint: "Allow subagent tasks to switch models mid-turn if interrupted.",
+        relaySubagentResultToParent: "Relay handed-off subagent results to parent",
+        relaySubagentResultToParentHint: "Send the final result of a handed-off subagent back to its parent orchestrator.",
         failoverBackgroundAgents: "Allow background agent handoffs",
         failoverBackgroundAgentsHint: "Allow scheduled or background runs to hand off mid-turn.",
         minRemainingPct: "Minimum remaining quota",
@@ -242,6 +245,9 @@ export const messages = defineTranslations({
         cleared: "Resumed all paused models",
         manual: "Paused manually from UI",
         continued: "Continued on an available model",
+        relayCompleted: "Subagent handoff completed",
+        relayFailed: "Subagent handoff failed",
+        relayExhausted: "The subagent ran out of fallback models",
         usageLimit: "Usage limit reached",
         usageAvailable: "Usage available",
         usageUnknown: "Usage unknown",
@@ -269,6 +275,7 @@ export const messages = defineTranslations({
         cooldown_recorded: "Model paused",
         midflight_handoff: "Chat handed off",
         midflight_skipped: "Handoff skipped",
+        handoff_relayed: "Relayed to parent",
         cooldown_cleared: "Model resumed",
       },
       sim: {
@@ -306,6 +313,8 @@ export const messages = defineTranslations({
         useLocalHealthProbesHint: "로컬 모델을 쓰기 전에 상태 확인 URL로 연결 상태를 먼저 확인합니다.",
         failoverSubagents: "서브에이전트 전환 허용",
         failoverSubagentsHint: "서브에이전트 작업도 실행 중 막히면 다음 모델로 이어갑니다.",
+        relaySubagentResultToParent: "전환된 서브에이전트 결과 부모에게 전달",
+        relaySubagentResultToParentHint: "실행 중 전환된 서브에이전트의 최종 결과를 부모 에이전트에 전달합니다.",
         failoverBackgroundAgents: "백그라운드 에이전트 전환 허용",
         failoverBackgroundAgentsHint: "예약 실행이나 백그라운드 작업도 도중 막히면 전환을 허용합니다.",
         minRemainingPct: "최소 남은 사용량",
@@ -524,6 +533,9 @@ export const messages = defineTranslations({
         cleared: "일시 중지된 모델을 모두 다시 쓰도록 했습니다.",
         manual: "화면에서 직접 일시 중지를 설정했습니다.",
         continued: "사용 가능한 모델로 작업을 이어갔습니다.",
+        relayCompleted: "전환된 서브에이전트가 작업을 마쳤습니다.",
+        relayFailed: "전환된 서브에이전트의 작업이 실패했습니다.",
+        relayExhausted: "서브에이전트가 쓸 수 있는 대체 모델이 없습니다.",
         usageLimit: "사용 한도에 도달했습니다.",
         usageAvailable: "남은 사용량이 있습니다.",
         usageUnknown: "사용량을 확인할 수 없습니다.",
@@ -551,6 +563,7 @@ export const messages = defineTranslations({
         cooldown_recorded: "모델 일시 중지",
         midflight_handoff: "채팅 전환",
         midflight_skipped: "전환 생략",
+        handoff_relayed: "부모에게 전달",
         cooldown_cleared: "모델 다시 쓰기",
       },
       sim: {
@@ -583,8 +596,20 @@ for (const key of Object.keys(reason) as (keyof typeof reason)[]) {
 reasonKeys.set("cleared all cooldowns", "detail.cleared");
 reasonKeys.set("manual cooldown from ui", "detail.manual");
 
-export function friendlyReason(value: string, translate: (key: ReasonKey) => string): string {
-  const key = reasonKeys.get(value.trim().toLowerCase());
+const relayReasons = new Map<string, ReasonKey>([
+  ["completed", "detail.relayCompleted"],
+  ["failed", "detail.relayFailed"],
+  ["exhausted", "detail.relayExhausted"],
+]);
+
+export function relayResultTone(value: string): "warning" | "success" {
+  const status = value.trim().toLowerCase();
+  return status === "failed" || status === "exhausted" ? "warning" : "success";
+}
+
+export function friendlyReason(value: string, translate: (key: ReasonKey) => string, kind?: RoutingEventKind): string {
+  const normalized = value.trim().toLowerCase();
+  const key = (kind === "handoff_relayed" ? relayReasons.get(normalized) : undefined) ?? reasonKeys.get(normalized);
   return key ? translate(key) : value;
 }
 
