@@ -151,11 +151,11 @@ export function registerHooks(
         ? findModelCooldown(store, provider, model, catalog)
         : store.listActive().some(row => row.provider.toLowerCase() === provider.toLowerCase()));
       // Leave time to handle the reader timeout before the outer hook deadline.
-      const usageDeadline = Date.now() + PREFLIGHT_HARD_CAP_MS - 100;
+      const deadline = Date.now() + PREFLIGHT_HARD_CAP_MS;
       const decisionPromise = decide(request, paseo, (resolved, providers) => {
         model = resolved;
         catalog = providers;
-        return cooling() ? usageDeadline : undefined;
+        return cooling() ? deadline - 100 : undefined;
       });
       const timedOut = Symbol("timeout");
       const timeout = (ms: number) => new Promise<typeof timedOut>(resolve => {
@@ -164,10 +164,12 @@ export function registerHooks(
       let result = await Promise.race([decisionPromise, timeout(PREFLIGHT_TIMEOUT_MS)]);
       if (disposed || signal.aborted) return;
       if (result === timedOut && cooling()) {
-        result = await Promise.race([decisionPromise, timeout(PREFLIGHT_HARD_CAP_MS - PREFLIGHT_TIMEOUT_MS)]);
+        const remaining = deadline - Date.now();
+        if (remaining <= 0) return cached;
+        result = await Promise.race([decisionPromise, timeout(remaining)]);
       }
       if (disposed || signal.aborted) return;
-      if (!result || result === timedOut) return cached;
+      if (!result || result === timedOut || Date.now() >= deadline) return cached;
       const { fromKey, decision } = result;
       const { target, action, tier } = decision;
       const details = { fromKey, tierId: tier?.id ?? null, reason: redactSecrets(decision.reason),

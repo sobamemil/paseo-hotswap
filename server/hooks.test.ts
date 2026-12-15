@@ -1671,7 +1671,7 @@ for (const elapsed of [1500, 1600, 6000]) {
       if (provider === "beta") await gate;
       return { exhausted: provider === "alpha", remainingPct: 80, resetsAt: null, detail: "" };
     };
-    t.mock.timers.enable({ apis: ["setTimeout"] });
+    t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: Date.now() });
     const pending = invoke("agent.create.before", {
       request: { workspaceId: null, config: { provider: "alpha", model: "m1", cwd: dir } },
     });
@@ -1838,5 +1838,43 @@ for (const model of ["short", undefined]) {
     t.mock.timers.reset();
     assert.equal(result?.config.provider, "beta");
     await eventually(() => store.listHistory().some(row => row.kind === "preflight_reroute"));
+  });
+}
+
+for (const scenario of ["delayed first timer", "late decision before timer callback"]) {
+  test("absolute preflight deadline: " + scenario, async t => {
+    const { services, invoke, cool, dir, store } = await fixture(t);
+    await cool();
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    services.healthProber.check = async () => {
+      await gate;
+      return { healthy: true, status: "healthy", detail: "Available" };
+    };
+    const start = Date.now();
+    t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: start });
+    const pending = invoke("agent.create.before", {
+      request: { workspaceId: null, config: { provider: "alpha", model: "m1", cwd: dir } },
+    });
+    let settled = false;
+    void pending.then(() => { settled = true; });
+    await flushPreflight();
+    t.mock.timers.tick(2000);
+    await flushPreflight();
+    assert.equal(settled, false);
+    if (scenario === "delayed first timer") {
+      t.mock.timers.tick(4000);
+      await flushPreflight();
+      assert.equal(settled, true, "the hook must finish at 6000ms even after timer lag");
+    }
+    // Advance the clock without dispatching the second timer.
+    t.mock.timers.setTime(start + 6200);
+    release();
+    const result = await pending;
+    await flushPreflight();
+    t.mock.timers.reset();
+    await store.pruneExpired();
+    assert.equal(result, undefined);
+    assert.deepEqual(store.listHistory(), []);
   });
 }
