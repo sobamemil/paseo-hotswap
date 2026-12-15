@@ -1,14 +1,16 @@
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { Pressable, Text, View } from "react-native";
 import {
-  useAgent, useRpc, useSubscription, useTranslation,
+  useAgent, useRpc, useSettings, useSubscription, useTranslation,
   type PluginComposerPillItemProps, type PluginComposerPillPopoverProps,
 } from "@getpaseo/plugin/client";
-import { ComposerPill, Icon, ProviderIcon, useToast } from "@getpaseo/plugin/client/ui";
+import { ComposerPill, Icon, ProviderIcon, useToast, type PluginIconProps } from "@getpaseo/plugin/client/ui";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { changesSubscription, clearCooldownRpc, getCatalogRpc, getStateRpc } from "../shared/rpc";
 import { METADATA_NS, PLUGIN_ID } from "../shared/constants";
-import { candidateKey, canonicalModelKey, resolveFriendlyDisplay, resolveFriendlyKey } from "../shared/types";
+import { candidateKey, canonicalModelKey, splitCandidateKey } from "../shared/types";
+import { routerSettings } from "../shared/settings";
+import { activeModelDisplay, resolvePillPresentation } from "./pill-presentation";
 import { formatCountdown, messages } from "./i18n";
 
 // Isolate cache entries for different hosts sharing one client.
@@ -95,8 +97,9 @@ function RouterPopover({ agentId, host, theme, layout, close, openScreen }: Plug
     onError: () => toast.error(t("cooldown.clearError")),
   });
 
-  const from = typeof source === "string" ? resolveFriendlyKey(providers, source) : "";
-  const current = provider && model ? resolveFriendlyDisplay(providers, provider, model).combined : provider ?? model;
+  const previous = typeof source === "string" ? splitCandidateKey(source) ?? { model: source } : null;
+  const from = previous ? activeModelDisplay({ ...previous, providers }).combined : "";
+  const current = activeModelDisplay({ provider, model, providers }).combined;
   const countdown = currentCooldown ? formatCountdown(currentCooldown.expiresAt, now, locale) : "";
   const badgeText = routed
     ? t("pill.switchedAuto")
@@ -175,12 +178,21 @@ function RouterPopover({ agentId, host, theme, layout, close, openScreen }: Plug
 }
 
 export function RouterPill({ agentId, host, openPopover }: PluginComposerPillItemProps) {
-  const { source, isCurrentModelCooling } = useRoutingInfo(agentId, host.id);
+  const { provider, model, source, isCurrentModelCooling, providers } = useRoutingInfo(agentId, host.id);
+  const settings = useSettings(routerSettings);
+  const alwaysShow = settings.status === "ready" ? settings.values.alwaysShowActiveModel : true;
   const { t } = useTranslation(messages);
-  if (!source && !isCurrentModelCooling) return null;
+  const pill = resolvePillPresentation({
+    provider, model, source, isCurrentModelCooling, providers, alwaysShow,
+    routedLabel: t("pill.routed"), coolingLabel: t("pill.modelCooling"), titleLabel: t("pill.title"),
+  });
+  const providerIcon = useMemo(() => provider
+    ? ({ size, color }: PluginIconProps) => <ProviderIcon provider={provider} size={size} color={color} />
+    : "Cpu", [provider]);
+  if (!pill.visible) return null;
+  const icon = pill.iconKind === "routed" ? "Shuffle" : pill.iconKind === "cooling" ? "Clock"
+    : pill.iconKind === "provider" ? providerIcon : "Cpu";
   return (
-    <ComposerPill icon={source ? "Shuffle" : "Clock"}
-      label={source ? t("pill.routed") : t("pill.modelCooling")}
-      title={t("pill.title")} onPress={() => openPopover(RouterPopover)} />
+    <ComposerPill icon={icon} label={pill.label} title={pill.title} onPress={() => openPopover(RouterPopover)} />
   );
 }

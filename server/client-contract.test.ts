@@ -114,3 +114,17 @@ test("settings expose automatic failback with both timeline and history translat
     }
   }
 });
+
+test("active model display defaults on and exposes a localized setting", async () => {
+  const { RouterSettingsSchema } = await import("../shared/settings.js");
+  const { messages } = await import("../client/i18n.js");
+  assert.equal(RouterSettingsSchema.parse({}).alwaysShowActiveModel, true);
+  assert.equal(RouterSettingsSchema.parse({ alwaysShowActiveModel: false }).alwaysShowActiveModel, false);
+  const settings = (await screen("SettingsScreen")).getText();
+  assert.match(settings, /\["alwaysShowActiveModel", "alwaysShowActiveModelHint"\]/);
+  for (const locale of ["en", "ko"] as const) {
+    const { alwaysShowActiveModel, alwaysShowActiveModelHint } = (messages.resources[locale] as typeof messages.resources.en).settings;
+    assert.ok(alwaysShowActiveModel.trim());
+    assert.ok(alwaysShowActiveModelHint.trim());
+  }
+});

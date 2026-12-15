@@ -93,6 +93,7 @@ const switchingSwitches = [
   ["preflightEnabled", "preflightHint"],
   ["midflightFailoverEnabled", "midflightHint"],
   ["autoFailbackEnabled", "autoFailbackHint"],
+  ["alwaysShowActiveModel", "alwaysShowActiveModelHint"],
 ] as const;
 const reliabilitySwitches = [
   ["overloadTriggersFailover", "overloadTriggersFailoverHint"],
