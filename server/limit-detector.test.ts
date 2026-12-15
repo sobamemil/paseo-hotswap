@@ -188,3 +188,8 @@ for (const message of ["HTTP status:402", "status:402", "code:402"]) {
     assert.equal(completed({ type: "notification", level: "warning", message })?.reason, "spend_cap");
   });
 }
+
+for (const message of ["src/status:402:17: unexpected token", "src/code:402:3", "src/status:402",
+  "status:402:17", "code:402:3", "src\\code:402"]) {
+  test("ignore file coordinates in " + message, () => assert.equal(failed(message), null));
+}
