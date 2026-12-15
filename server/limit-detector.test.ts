@@ -256,3 +256,24 @@ for (const point of ["a", "😀"]) {
     assert.equal(failed(prefix)?.reason, "spend_cap");
   });
 }
+
+test("separate failure and warning signals cannot form a monthly allowance phrase", () => {
+  const detect = (message: string, warning: string) => detectLimitFailure({
+    outcome: { kind: "failed", error: { message } },
+    turnItems: [{ type: "notification", level: "warning", message: warning }],
+    observedAt,
+  });
+  assert.equal(detect("Failed to export monthly report", "Query result limit is 1000 rows."), null);
+  assert.equal(detect("HTTP 429", "Monthly quota exceeded")?.reason, "monthly_allowance");
+});
+
+test("check the original length before accepting a closing stop notice", () => {
+  const text = "Error: HTTP 429 in the following example: " + JSON.stringify({ trace: "x".repeat(5000) });
+  assert.equal(completed({ type: "assistant_message", text }), null);
+});
+
+test("a long JSON trace preserves the preceding rate limit code", () => {
+  const text = JSON.stringify({ code: "rate_limit_exceeded", trace: "x".repeat(5000) });
+  assert.equal(failed(text)?.reason, "rate_limit");
+  assert.equal(completed({ type: "error", message: text })?.reason, "rate_limit");
+});

@@ -77,11 +77,11 @@ function boundedSignal(text: string) {
     end += point.length;
     if (++count === MAX_SIGNAL_CODE_POINTS) break;
   }
-  // A cut inside a token can turn a longer number into a status code.
-  if (end < text.length && !/\s/.test(text[end])) {
-    while (end > 0 && !/\s/.test(text[end - 1])) end--;
-  }
-  return text.slice(0, end);
+  if (end === text.length) return text;
+  const capped = text.slice(0, end);
+  // A whitespace boundary already ends a complete token. Preserve JSON delimiters.
+  if (/\s/.test(text[end])) return capped;
+  return capped.replace(/[\p{L}\p{N}_]+$/u, "") || capped;
 }
 
 const paymentStatus = /(?<![\\/])\b(?:HTTP(?:\/\d+(?:\.\d+)?)?|status|code)(?:\s*:\s*|\s+)\(?402\b(?!:\d)|\bError:\s*402:|\b(?:billing|payment|usage|balance)(?:\s+failed)?\s*\(402\)|(?:\b402|\(402\))(?::\s*|\s+)(?:billing|payment|usage|balance)\b/i;
@@ -122,37 +122,44 @@ export function detectLimitFailure(params: {
 }): LimitDetection | null {
   const { outcome, turnItems, observedAt = new Date(), includeOverload = true } = params;
   if (outcome.kind === "canceled") return null;
-  const errorSignals: string[] = [];
-  const addCode = (code?: string) => {
-    if (code) errorSignals.push(code === "402" ? "HTTP 402" : boundedSignal(code));
-  };
+  const signals: { raw: string; normalized: string; isError: boolean }[] = [];
+  function addSignal(text: string, isError = true) {
+    const raw = boundedSignal(text);
+    signals.push({ raw, normalized: raw.replace(/[_-]+/g, " ").replace(/\s+/g, " "), isError });
+  }
+  function addCode(code?: string) {
+    if (code) addSignal(code === "402" ? "HTTP 402" : code);
+  }
   if (outcome.kind === "failed") {
     addCode(outcome.error.code);
-    errorSignals.push(boundedSignal(outcome.error.message));
+    addSignal(outcome.error.message);
   }
   const items = turnItems.filter(isItem);
   for (const item of items) {
     if (item.type !== "error" && !(item.type === "notification" && item.level !== "info")) continue;
     if (typeof item.code === "string") addCode(item.code);
-    if (typeof item.message === "string") errorSignals.push(boundedSignal(item.message));
-    else if (typeof item.text === "string") errorSignals.push(boundedSignal(item.text));
+    if (typeof item.message === "string") addSignal(item.message);
+    else if (typeof item.text === "string") addSignal(item.text);
   }
-  let notice: string | undefined;
   const closing = items.at(-1);
   if (closing?.type === "assistant_message" && typeof closing.text === "string") {
-    const text = boundedSignal(closing.text);
-    if (outcome.kind === "failed") errorSignals.push(text);
-    else if (!items.some(item => item.type === "tool_call") && isStopNotice(text)) notice = text;
+    if (outcome.kind === "failed") addSignal(closing.text);
+    else if (!items.some(item => item.type === "tool_call") && isStopNotice(closing.text)) {
+      addSignal(closing.text, false);
+    }
   }
-  // Completed notices can supply explicit failure phrases, but never a payment status.
-  const raw = (notice ? [...errorSignals, notice] : errorSignals).join("\n");
-  const normalized = raw.replace(/[_-]+/g, " ").replace(/\s+/g, " ");
-  if (contextError.test(normalized)) return null;
+  if (signals.some(signal => contextError.test(signal.normalized))) return null;
   for (const [reason, pattern] of patterns) {
     if (reason === "provider_overload" && !includeOverload) continue;
-    if (pattern.test(normalized) || (reason === "spend_cap" && errorSignals.some(signal => paymentStatus.test(signal)))) {
-      // Store a bounded category only, never raw prompts or provider diagnostics.
-      return { reason, resetAt: parseResetTimestamp(raw, observedAt), detail: reason.replaceAll("_", " ") };
+    for (const { raw, normalized, isError } of signals) {
+      if (!pattern.test(normalized) && !(isError && reason === "spend_cap" && paymentStatus.test(raw))) continue;
+      // A provider may put the reason in its code and the reset time in its message.
+      let resetAt = parseResetTimestamp(raw, observedAt);
+      for (const signal of signals) {
+        if (resetAt) break;
+        if (signal.raw !== raw) resetAt = parseResetTimestamp(signal.raw, observedAt);
+      }
+      return { reason, resetAt, detail: reason.replaceAll("_", " ") };
     }
   }
   return null;
