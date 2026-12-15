@@ -1,6 +1,6 @@
 HotSwap automatically switches your Paseo chat to the next backup model when the current one hits a limit or goes offline.
 
-Group your preferred models in priority order (for example **Flagship** with `Claude Opus 4.6`, `GPT-5.4`, and `Gemini 2.5 Pro`, or **Local** with `Qwen 3 32B` on Ollama). Whenever a chat, profile, or schedule uses a model in that group, HotSwap routes by deterministic rules with zero extra model calls.
+Group your preferred models in priority order (for example **Flagship** with `Claude Opus 5.5`, `GPT-6.3 Astra`, and `Gemini 4 Carbon`, or **Local** with `Qwen4-35B-A3B` on Ollama). Whenever a chat, profile, or schedule uses a model in that group, HotSwap routes by deterministic rules with zero extra model calls.
 
 ## Key capabilities
 

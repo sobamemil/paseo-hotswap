@@ -1,6 +1,6 @@
 쓰던 모델이 한도에 걸리거나 오류가 나면 정해둔 다음 모델로 자동 전환해 Paseo 작업을 이어 주는 플러그인입니다.
 
-**Flagship**(`Claude Opus 4.6`, `GPT-5.4`, `Gemini 2.5 Pro`)이나 **Local**(Ollama `Qwen 3 32B`)처럼 그룹에 모델을 우선순위대로 넣어 두세요. 채팅, 프로필, 일정이 그룹 모델을 쓰면 HotSwap이 규칙으로 바로 판단해 별도의 모델 호출 없이 전환합니다.
+**Flagship**(`Claude Opus 5.5`, `GPT-6.3 Astra`, `Gemini 4 Carbon`)이나 **Local**(Ollama `Qwen4-35B-A3B`)처럼 그룹에 모델을 우선순위대로 넣어 두세요. 채팅, 프로필, 일정이 그룹 모델을 쓰면 HotSwap이 규칙으로 바로 판단해 별도의 모델 호출 없이 전환합니다.
 
 ## 주요 기능
 
