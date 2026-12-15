@@ -66,7 +66,7 @@ export function parseResetTimestamp(text: string, observedAt: Date): Date | null
   return clock && (clock[5] || clock[6]) ? wallClock(clock, observedAt) : null;
 }
 
-const paymentStatus = /\b(?:HTTP(?:\/\d+(?:\.\d+)?)?|status|code):?\s+\(?402\b|\bError:\s*402:|\b(?:billing|payment|usage|balance)(?:\s+failed)?\s*\(402\)|(?:\b402|\(402\))(?::\s*|\s+)(?:billing|payment|usage|balance)\b/i;
+const paymentStatus = /\b(?:HTTP(?:\/\d+(?:\.\d+)?)?|status|code)(?:\s*:\s*|\s+)\(?402\b|\bError:\s*402:|\b(?:billing|payment|usage|balance)(?:\s+failed)?\s*\(402\)|(?:\b402|\(402\))(?::\s*|\s+)(?:billing|payment|usage|balance)\b/i;
 const contextError = /\b(?:context (?:length|window)|(?:prompt|input) (?:is )?too long|maximum context|too many tokens)\b/i;
 const patterns: [LimitReason, RegExp][] = [
   ["monthly_allowance", /\b(?:monthly\b.{0,120}\b(?:allowance|quota|limit)|reached your monthly)\b/i],
@@ -78,9 +78,9 @@ const patterns: [LimitReason, RegExp][] = [
   ["provider_unreachable", /\b(?:ECONNREFUSED|ENOTFOUND|ETIMEDOUT|socket hang up|unresponsive acp process|failed to connect|unknown model key [^:]+: model not found)\b/i],
 ];
 
-// Completed turns may legitimately discuss provider failures. Only a short
-// standalone stop notice is evidence without an error event.
-const stopNotice = /^(?:\[System Error\]|Error:|402(?=(?::\s*|\s+)(?:billing|payment|usage|balance)\b)|unknown model key [\w.-]+: model not found|(?:Usage )?balance exhausted|HTTP(?:\/\d+(?:\.\d+)?)?\s+\d{3}|You(?:['’]?ve| have)\s+(?:hit|reached)|(?:Monthly|Weekly|Daily|Session|Usage|Rate)\s+(?:allowance|limit|quota)|Quota\s+(?:exceeded|reached|exhausted)|Too many requests|Service unavailable|Temporarily unavailable|Overloaded|Insufficient quota|Credit balance|Spending cap|Budget\s+(?:reached|exceeded|exhausted))(?=$|[\s.,:!(])/i;
+// Without an error event, require an explicit error prefix or a provider notice.
+// HTTP labels and status numbers alone never establish that a completed turn failed.
+const stopNotice = /^(?:\[System Error\]|Error:|unknown model key [\w.-]+: model not found|(?:Usage )?balance exhausted|You(?:['’]?ve| have)\s+(?:hit|reached)|(?:Monthly|Weekly|Daily|Session|Usage|Rate)\s+(?:allowance|limit|quota)|Quota\s+(?:exceeded|reached|exhausted)|Too many requests|Service unavailable|Temporarily unavailable|Overloaded|Insufficient quota|Credit balance|Spending cap|Budget\s+(?:reached|exceeded|exhausted))(?=$|[\s.,:!(])/i;
 
 function isStopNotice(text: string) {
   const message = text.trim();
