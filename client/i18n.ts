@@ -196,7 +196,7 @@ export const messages = defineTranslations({
         disabled: "Off",
         unchecked: "Not checked",
         quota: "{{value}}% left",
-        window: {
+        quotaWindow: {
           "5h": "5h",
           daily: "1d",
           weekly: "wk",
@@ -496,7 +496,7 @@ export const messages = defineTranslations({
         disabled: "꺼짐",
         unchecked: "확인 전",
         quota: "잔여 {{value}}%",
-        window: {
+        quotaWindow: {
           "5h": "5시간",
           daily: "일간",
           weekly: "주간",

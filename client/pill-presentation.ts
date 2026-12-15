@@ -32,6 +32,18 @@ const SUBPROVIDER_SLUG_RE = /^([a-z0-9][a-z0-9._-]*)\/(.+)$/i;
 const AGGREGATOR_PROVIDERS = new Set(["opencode", "openrouter", "litellm", "gateway", "proxy", "router"]);
 
 const PROVIDER_ALIASES: Readonly<Record<string, string>> = {
+  "claude-code": "Claude Code",
+  "gemini-cli": "Gemini CLI",
+  "azure-openai": "Azure OpenAI",
+  "amazon-bedrock": "Bedrock",
+  "vertex-ai": "Vertex",
+  "together-ai": "Together",
+  "fireworks-ai": "Fireworks",
+  "moonshot-ai": "Moonshot",
+  zhipuai: "Zhipu",
+  dashscope: "DashScope",
+  minimax: "MiniMax",
+  mlx: "MLX",
   aistudio: "AI Studio",
   "ai-studio": "AI Studio",
   "google-ai-studio": "AI Studio",
@@ -60,6 +72,10 @@ const PROVIDER_ALIASES: Readonly<Record<string, string>> = {
 const PROVIDER_WORDS: Readonly<Record<string, string>> = {
   ai: "AI",
   api: "API",
+  cli: "CLI",
+  mlx: "MLX",
+  minimax: "MiniMax",
+  dashscope: "DashScope",
   aws: "AWS",
   deepseek: "DeepSeek",
   gcp: "GCP",
@@ -75,6 +91,15 @@ const PROVIDER_WORDS: Readonly<Record<string, string>> = {
 
 const MODEL_WORDS: Readonly<Record<string, string>> = {
   chatgpt: "ChatGPT",
+  gguf: "GGUF",
+  mlx: "MLX",
+  fp8: "FP8",
+  bf16: "BF16",
+  llama: "Llama",
+  kimi: "Kimi",
+  grok: "Grok",
+  gemma: "Gemma",
+  mistral: "Mistral",
   deepseek: "DeepSeek",
   glm: "GLM",
   gpt: "GPT",
@@ -106,29 +131,33 @@ export function formatProviderLabel(raw: string): string {
   if (/[A-Z]/.test(base) && /\s/.test(base)) return base;
 
   const lower = base.toLowerCase();
-  if (PROVIDER_ALIASES[lower]) return PROVIDER_ALIASES[lower];
+  if (Object.hasOwn(PROVIDER_ALIASES, lower)) return PROVIDER_ALIASES[lower];
 
   const stripped = lower
     .replace(/2api$/i, "")
     .replace(/[-_](?:plan|proxy)$/i, "")
     .trim();
   const normalized = stripped || lower;
-  if (PROVIDER_ALIASES[normalized]) return PROVIDER_ALIASES[normalized];
+  if (Object.hasOwn(PROVIDER_ALIASES, normalized)) return PROVIDER_ALIASES[normalized];
 
   if (/[A-Z]/.test(base) && !/[-_]/.test(base)) return base;
 
   return normalized
     .split(/[-_]+/)
     .filter(Boolean)
-    .map(word => PROVIDER_WORDS[word] ?? (word[0].toUpperCase() + word.slice(1)))
+    .map(word => Object.hasOwn(PROVIDER_WORDS, word) ? PROVIDER_WORDS[word] : word[0].toUpperCase() + word.slice(1))
     .join(" ");
 }
 
 function humanizeModelSlug(value: string): string {
-  if (!value || /\s/.test(value) || !/[-_]/.test(value)) return value;
-  const tokens = value.split(/[-_]+/).filter(Boolean).map(token => {
+  if (!value || /\s/.test(value)) return value;
+  if (/^o\d+(?:-mini)?$/i.test(value)) return value.toLowerCase();
+  const tokens = value.split("-").filter(Boolean).flatMap(part =>
+    /^q\d_[a-z0-9_]+$/i.test(part) ? [part] : part.split("_").filter(Boolean),
+  ).map(token => {
     const lower = token.toLowerCase();
-    if (MODEL_WORDS[lower]) return MODEL_WORDS[lower];
+    if (/^q\d_/.test(lower)) return lower.toUpperCase();
+    if (Object.hasOwn(MODEL_WORDS, lower)) return MODEL_WORDS[lower];
     if (/^o\d+$/.test(lower) || /^\d+(?:\.\d+)*$/.test(lower) || lower === "4o") return lower;
     if (/^\d+(?:\.\d+)?[bm]$/.test(lower) || /^a\d+b$/.test(lower)) return lower.toUpperCase();
     return token[0].toUpperCase() + token.slice(1);
@@ -222,14 +251,14 @@ export function activeModelDisplay({ providers, provider, model }: ActiveModel) 
   const subProviderRaw = slash && readable(slash[1]) ? slash[1] : "";
   const rawModelRemainder = slash && subProviderRaw ? slash[2] : raw;
 
-  const shortProvider = subProviderRaw
-    ? formatProviderLabel(subProviderRaw)
-    : catalogProvider
-      ? stripTrailingParenthetical(readable(resolvedProvider)) || formatProviderLabel(id)
-      : formatProviderLabel(id);
+  const upstream = formatProviderLabel(subProviderRaw);
+  const host = (catalogProvider && stripTrailingParenthetical(readable(resolvedProvider))) || formatProviderLabel(id);
+  // OpenRouter namespaces identify model publishers. OpenCode prefixes identify the active provider.
+  const publisher = id.toLowerCase() === "openrouter" && upstream !== host ? upstream : "";
+  const shortProvider = publisher ? host : upstream || host;
 
   let value = (catalogModel?.label.trim() ? resolvedModel.trim() : rawModelRemainder) || raw;
-  const prefixes = [id, resolvedProvider, shortProvider, subProviderRaw]
+  const prefixes = [id, resolvedProvider, shortProvider, upstream, subProviderRaw]
     .filter(Boolean)
     .map(prefix => prefix.toLowerCase());
   for (let match; (match = /^(.+?)\s*(?:::|\/|·)\s*/.exec(value));) {
@@ -240,9 +269,9 @@ export function activeModelDisplay({ providers, provider, model }: ActiveModel) 
   const cleanValue = readable(value) || readable(rawModelRemainder) || readable(raw);
   const fromCatalog = Boolean(catalogModel?.label.trim());
   const providerNames = [shortProvider, subProviderRaw, id, resolvedProvider].filter(Boolean);
-  const readableModel = cleanValue
-    ? (fromCatalog ? cleanValue : humanizeModelSlug(cleanValue))
-    : "";
+  const readableModel = fromCatalog && cleanValue !== rawModelRemainder
+    ? cleanValue
+    : humanizeModelSlug(cleanValue);
   const fullModel = readableModel
     ? normalizeModelText(stripRedundantProviderNote(readableModel, providerNames))
     : "";
@@ -251,13 +280,17 @@ export function activeModelDisplay({ providers, provider, model }: ActiveModel) 
     : "";
 
   const label = joinIdentity(shortProvider, shortModel);
-  const combined = joinIdentity(shortProvider, fullModel || shortModel);
+  const showPublisher = publisher && !fullModel.toLowerCase().startsWith(publisher.toLowerCase() + " ");
+  const combined = joinIdentity(showPublisher ? joinIdentity(shortProvider, publisher) : shortProvider, fullModel || shortModel);
   return { providerLabel: shortProvider, modelLabel: shortModel, label, combined };
 }
 
 const PILL_LIMIT = 17;
 const PILL_PROVIDERS = new Map([
   ["antigravity", "AG"], ["ai studio", "AIS"], ["google ai", "G-AI"], ["google ai plan", "G-AI"],
+  ["claude code", "Claude"], ["gemini cli", "Gemini"], ["azure openai", "Azure"],
+  ["github copilot", "Copilot"], ["google vertex", "Vertex"], ["aws bedrock", "Bedrock"],
+  ["dashscope", "Alibaba"], ["google ai studio", "AIS"],
   ["opencode", "OC"], ["openrouter", "OR"], ["lm studio", "LMS"], ["anthropic", "Claude"], ["openai", "OAI"],
 ]);
 
@@ -269,28 +302,53 @@ function fitPillText(text: string, limit: number): string {
   return chars[limit] === " " ? prefix : prefix.replace(/\s+\S*$/, "");
 }
 
+// Slugs may already have been split into words by the catalog formatter.
+const variantSuffix = /(?:[\s_-]+(?:instruct|chat|it|gguf|mlx|fp8|bf16|q\d_[a-z0-9_]+|persistent|preview|latest|free|exp|experimental|a\d+b|\d{8}|versatile))+$/i;
+
+function compactModelName(label: string): string {
+  return humanizeModelSlug(label.trim().replace(variantSuffix, ""));
+}
+
+function fits(text: string): boolean {
+  return Array.from(text).length <= PILL_LIMIT;
+}
+
 /** Shorten only the outside label. The tooltip and popover retain the full identity. */
 export function compactPillLabel(providerLabel: string, modelLabel: string): string {
-  let provider = PILL_PROVIDERS.get(providerLabel.toLowerCase()) ?? providerLabel;
-  let model = modelLabel
-    .replace(/[\s_-]+(?:nokeepai|unbound)(?:[\s_-].*)?$/i, "")
-    .replace(/(?:[\s_-]+(?:persistent|ultra|preview|latest|free|a\d+b|\d{8}))+$/i, "")
-    .trim();
+  const name = formatProviderLabel(providerLabel);
+  let provider = PILL_PROVIDERS.get(name.toLowerCase()) ?? name;
+  let model = compactModelName(modelLabel);
   if (!provider) return fitPillText(model, PILL_LIMIT);
-  if (!model || providerLabel.toLowerCase() === model.toLowerCase()) return fitPillText(provider, PILL_LIMIT);
+  if (!model || name.toLowerCase() === model.toLowerCase()) return fitPillText(provider, PILL_LIMIT);
 
+  const nativeFamily = model.toLowerCase().startsWith(provider.toLowerCase() + " ")
+    || (provider === "Google" && /^Gemini\b/i.test(model))
+    || (provider === "Mistral" && /^(?:Codestral|Devstral|Magistral)\b/i.test(model));
+  if (nativeFamily && fits(model)) return model;
+  if (provider === "Codex") model = model.replace(/\s+Codex\b/i, "");
   model = model
-    .replace(/^Gemini[\s_-]+(\d+(?:\.\d+)*)[\s_-]+/i, "G$1 ")
+    .replace(/^Claude\s+/i, "")
+    .replace(/^Gemini\s+(\d+(?:\.\d+)*)/i, "G$1")
     .replace(/^(G[\d.]+ )Hydrogen\b/i, "$1Hydro")
     .replace(/^GPT-(\d+(?:\.\d+)*[a-z]?)\s+(?=\S)/i, "$1 ");
-  if (model.toLowerCase().startsWith(provider.toLowerCase() + " ")) return fitPillText(model, PILL_LIMIT);
+  if (nativeFamily) return fitPillText(model, PILL_LIMIT);
+  if (fits(joinIdentity(provider, model))) return joinIdentity(provider, model);
 
-  if (Array.from(joinIdentity(provider, model)).length > PILL_LIMIT && Array.from(provider).length > 6) {
-    const words = provider.split(/[\s_-]+/);
-    provider = words.length > 1 ? words.map(word => Array.from(word)[0]).join("") : provider;
-    provider = fitPillText(provider, 6);
+  if (provider === "Bedrock") provider = "AWS";
+  if (provider === "Copilot" && !fits(provider + " " + model)) provider = "GH";
+  if (fits(joinIdentity(provider, model))) return joinIdentity(provider, model);
+  if (fits(provider + " " + model)) return provider + " " + model;
+
+  const words = provider.split(/[\s_-]+/).filter(Boolean);
+  if (words.length > 1) provider = words.map(word => Array.from(word)[0]).join("");
+  const available = PILL_LIMIT - Array.from(provider).length - 3;
+  if (available < 4) return fitPillText(model, PILL_LIMIT);
+  const short = fitPillText(model, available);
+  // Keep a version or parameter count when the provider would leave only a family name.
+  if (fits(model) && ((!/\d/.test(short) && /\d/.test(model)) || /\b(?:Ultra|Pro|Max|Mini)$/i.test(model))) {
+    return model;
   }
-  return joinIdentity(provider, fitPillText(model, PILL_LIMIT - Array.from(provider).length - 3));
+  return joinIdentity(provider, short);
 }
 
 export function resolvePillPresentation(input: PillInput) {

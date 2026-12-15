@@ -58,7 +58,7 @@ test("caps candidates but counts every distinct provider and model pair", () => 
 
 test("generic local engines and custom or opencode open-weight families stay local", () => {
   for (const engine of ["ollama", "lmstudio", "lm-studio", "llamacpp", "llama.cpp", "vllm", "mlx",
-    "local", "koboldcpp", "tabbyapi"]) {
+    "local", "koboldcpp", "tabbyapi", "jan", "sglang", "localai"]) {
     assert.equal(suggestStarterTiers([provider(engine, "model")]).tiers[0].localOnly, true, engine);
   }
   for (const engine of ["opencode", "custom"]) {
@@ -113,4 +113,39 @@ test("role preset handles smaller provider sets and routes unclassified cloud mo
   assert.deepEqual(small.tiers[0].candidates.map(c => c.model), ["gpt-4o", "claude-sonnet"]);
   assert.equal(small.tiers[1].localOnly, true);
   assert.deepEqual(suggestStarterTiers([], "role"), { tiers: [], detectedModels: 0 });
+});
+
+test("OpenCode cloud routes override open-weight family guesses in both presets", () => {
+  for (const preset of ["tier", "role"] as const) {
+    for (const upstream of [
+      "deepseek", "mistral", "openrouter", "groq", "together", "fireworks", "bedrock", "vertex",
+      "anthropic", "openai", "google", "xai", "moonshot", "zhipu", "minimax", "dashscope", "alibaba",
+      "perplexity", "cohere", "azure", "github-copilot", "OpenRouter",
+    ]) {
+      const route = upstream + "/deepseek-r1";
+      const result = suggestStarterTiers([provider("opencode", route)], preset);
+      assert.equal(result.tiers[0].id, preset === "tier" ? "tier-flagship" : "tier-reviewer", route);
+    }
+    for (const route of ["jan/gpt-4o", "sglang/model", "localai/model", "custom-engine/qwen3", "ollama/mistral"]) {
+      assert.equal(suggestStarterTiers([provider("opencode", route)], preset).tiers[0].localOnly, true, route);
+    }
+  }
+});
+
+test("cloud model families and fast variants are grouped independently of catalog size", () => {
+  const families = {
+    flagship: ["gpt-4o", "gpt-4.1", "grok-3", "grok4", "deepseek-r1", "deepseek-v3", "mistral-large",
+      "kimi-k2", "glm-4.7", "glm-5", "minimax-m1", "llama-4-maverick", "magistral", "command-a", "nova-pro", "nova-premier"],
+    fast: ["gpt-4o-mini", "gpt-4.1-nano", "magistral-small", "grok-4-lite", "nova-pro-micro",
+      "llama-4-scout-large", "grok-3-instant", "glm-4-air", "gpt-5-spark"],
+    reviewer: ["deepseek-r1", "magistral"],
+    worker: ["devstral-large", "codestral-pro", "qwen-coder-pro", "grok-code-pro", "gpt-4.1-mini"],
+    orchestrator: ["gpt-4.1", "grok-3", "grok-4", "mistral-large", "kimi-k2", "glm-4.7", "glm-5", "deepseek-v3"],
+  };
+  for (const [group, models] of Object.entries(families)) {
+    const preset = group === "flagship" || group === "fast" ? "tier" : "role";
+    for (const model of models) {
+      assert.equal(suggestStarterTiers([provider("cloud", model)], preset).tiers[0].id, "tier-" + group, model);
+    }
+  }
 });

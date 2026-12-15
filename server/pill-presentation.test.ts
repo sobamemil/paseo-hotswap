@@ -19,14 +19,14 @@ const catalog = [
     label: "OpenCode",
     status: "available",
     models: [
-      { id: "aistudio2api/gemini-4-neon", aliases: [], label: "Gemini 4 Neon (AI Studio)" },
+      { id: "ai-studio-proxy/gemini-4-neon", aliases: [], label: "Gemini 4 Neon (AI Studio)" },
       { id: "google-ai-plan/gemini-4-neon", aliases: [], label: "Gemini 4 Neon (Ultra Plan)" },
-      { id: "strata/qwen4-35b-a3b-unbound-ultra", aliases: [], label: "Qwen4-35B-A3B Unbound v1.2 Ultra (Strata, local)" },
+      { id: "engine/qwen4-35b-a3b-instruct-q4_k_m", aliases: [], label: "Qwen4-35B-A3B Instruct Q4_K_M (Engine, local)" },
     ],
   }),
   CatalogProviderSchema.parse({
-    id: "dots",
-    label: "Dots (GPT-6.3 Astra)",
+    id: "pool",
+    label: "Pool (GPT-6.3 Astra)",
     status: "available",
     models: [
       { id: "gpt-6.3-astra-persistent", aliases: [], label: "GPT-6.3 Astra (Persistent · Pool)" },
@@ -57,13 +57,15 @@ const base = {
 test("raw routes keep full popover and tooltip names alongside compact pill labels", () => {
   const cases = [
     ["antigravity", "gemini-4-neon", "AG · G4 Neon", "Antigravity · Gemini 4 Neon"],
-    ["opencode", "aistudio2api/gemini-4-hydrogen", "AIS · G4 Hydro", "AI Studio · Gemini 4 Hydrogen"],
+    ["opencode", "ai-studio-proxy/gemini-4-hydrogen", "AIS · G4 Hydro", "AI Studio · Gemini 4 Hydrogen"],
     ["opencode", "google-ai-plan/gemini-4-carbon", "G-AI · G4 Carbon", "Google AI · Gemini 4 Carbon"],
     ["codex", "gpt-6.3-astra", "Codex · 6.3 Astra", "Codex · GPT-6.3 Astra"],
-    ["dots", "gpt-6.3-astra-persistent", "Dots · 6.3 Astra", "Dots · GPT-6.3 Astra Persistent"],
-    ["opencode", "strata/qwen4-35b-a3b-nokeepai-unbound-ultra", "Strata · Qwen4",
-      "Strata · Qwen4 35B A3B Nokeepai Unbound Ultra"],
+    ["pool", "gpt-6.3-astra-persistent", "Pool · 6.3 Astra", "Pool · GPT-6.3 Astra Persistent"],
+    ["opencode", "engine/qwen4-35b-a3b-instruct-gguf", "Engine Qwen4 35B",
+      "Engine · Qwen4 35B A3B Instruct GGUF"],
     ["anthropic", "claude-opus-4-6", "Claude Opus 4.6", "Anthropic · Claude Opus 4.6"],
+    ["openrouter", "deepseek/deepseek-r1", "OR · DeepSeek R1", "OpenRouter · DeepSeek R1"],
+    ["mlx", "phi-4-instruct-q4_k_m", "MLX · Phi 4", "MLX · Phi 4 Instruct Q4_K_M"],
   ];
   for (const [provider, model, label, full] of cases) {
     const input = { ...base, providers: [], provider, model };
@@ -84,11 +86,85 @@ test("compact names keep useful versions, tiers and parameter counts when they f
   assert.equal(compactPillLabel("Codex", "GPT-5.4"), "Codex · GPT-5.4");
   assert.equal(compactPillLabel("", "GPT-6.3 Astra"), "GPT-6.3 Astra");
   for (const provider of ["Ollama", "Gemini", "Cursor"]) {
-    for (const suffix of ["-persistent", "-ultra", "-preview-latest-free", "-20250514", "-nokeepai-v2", "-unbound-v1"]) {
+    for (const suffix of ["-persistent", "-preview-latest-free", "-20250514", "-instruct", "-chat", "-it", "-gguf",
+      "-mlx", "-fp8", "-bf16", "-q4_k_m", "-q8_0", "-exp", "-experimental", "-a3b", "-instruct-q4_k_m-gguf"]) {
       assert.equal(compactPillLabel(provider, "Fast" + suffix), provider + " · Fast");
     }
   }
   assert.equal(compactPillLabel("Example Cloud Service", "Long Model Name"), "ECS · Long Model");
+});
+
+test("compact provider and model families preserve distinctive names within 17 characters", () => {
+  const cases = [
+    ["anthropic", "claude-opus-4-6", "Claude Opus 4.6"],
+    ["claude-code", "claude-sonnet-4-6", "Claude Sonnet 4.6"],
+    ["antigravity", "claude-opus-4-6", "AG · Opus 4.6"],
+    ["openrouter", "claude-sonnet-4-6", "OR · Sonnet 4.6"],
+    ["google-vertex", "claude-opus-4-6", "Vertex · Opus 4.6"],
+    ["aws-bedrock", "claude-sonnet-4-5", "AWS · Sonnet 4.5"],
+    ["bedrock", "claude-haiku", "Bedrock · Haiku"],
+    ["github-copilot", "claude-opus-4", "Copilot · Opus 4"],
+    ["openai", "gpt-5.4", "OAI · GPT-5.4"],
+    ["openai", "gpt-5.4-mini", "OAI · 5.4 Mini"],
+    ["openai", "gpt-4o", "OAI · GPT-4o"],
+    ["openai", "gpt-4o-mini", "OAI · 4o Mini"],
+    ["openai", "gpt-4.1", "OAI · GPT-4.1"],
+    ["openai", "o3", "OAI · o3"],
+    ["openai", "o3-mini", "OAI · o3-mini"],
+    ["openai", "o4-mini", "OAI · o4-mini"],
+    ["azure", "gpt-4o", "Azure · GPT-4o"],
+    ["azure-openai", "gpt-4.1", "Azure · GPT-4.1"],
+    ["cursor", "gpt-4o", "Cursor · GPT-4o"],
+    ["codex", "gpt-5.2-codex", "Codex · GPT-5.2"],
+    ["codex", "gpt-5.4", "Codex · GPT-5.4"],
+    ["codex", "gpt-6.3-astra", "Codex · 6.3 Astra"],
+    ["google", "gemini-2.5-pro", "Gemini 2.5 Pro"],
+    ["gemini", "gemini-2.5-flash", "Gemini 2.5 Flash"],
+    ["gemini-cli", "gemini-3-pro", "Gemini 3 Pro"],
+    ["google", "gemini-1.5-ultra", "Gemini 1.5 Ultra"],
+    ["ai-studio", "gemini-4-hydrogen", "AIS · G4 Hydro"],
+    ["google-ai", "gemini-2.5-pro", "G-AI · G2.5 Pro"],
+    ["vertex", "gemini-2.5-pro", "Vertex · G2.5 Pro"],
+    ["openrouter", "gemini-2.5-pro", "OR · G2.5 Pro"],
+    ["opencode", "gemini-2.5-pro", "OC · G2.5 Pro"],
+    ["deepseek", "deepseek-r1", "DeepSeek R1"],
+    ["deepseek", "deepseek-v3", "DeepSeek V3"],
+    ["deepseek", "deepseek-reasoner", "DeepSeek Reasoner"],
+    ["openrouter", "deepseek-r1", "OR · DeepSeek R1"],
+    ["xai", "grok-4", "xAI · Grok 4"],
+    ["xai", "grok-3-mini", "xAI · Grok 3 Mini"],
+    ["mistral", "mistral-large-latest", "Mistral Large"],
+    ["mistral", "codestral-latest", "Codestral"],
+    ["mistral", "devstral-small", "Devstral Small"],
+    ["moonshot", "kimi-k2", "Moonshot Kimi K2"],
+    ["zhipu", "glm-4.7", "Zhipu · GLM 4.7"],
+    ["minimax", "minimax-m1", "MiniMax M1"],
+    ["dashscope", "qwen-max", "Alibaba Qwen Max"],
+    ["alibaba", "qwen3", "Alibaba · Qwen3"],
+    ["together", "qwen3", "Together · Qwen3"],
+    ["fireworks", "llama-4", "Fireworks Llama 4"],
+    ["cerebras", "glm-4", "Cerebras · GLM 4"],
+    ["perplexity", "sonar", "Perplexity Sonar"],
+    ["cohere", "command-a", "Cohere Command A"],
+    ["groq", "llama-3.3-70b-versatile", "Groq · Llama 3.3"],
+    ["ollama", "llama-3.3-70b-instruct", "Llama 3.3 70B"],
+    ["ollama", "qwen3-32b-q4_k_m", "Ollama Qwen3 32B"],
+    ["ollama", "gemma-3-27b-it", "Ollama · Gemma 3"],
+    ["lm-studio", "qwen2.5-coder-32b-instruct", "LMS · Qwen2.5"],
+    ["llama.cpp", "phi-4", "llama.cpp · Phi 4"],
+    ["vllm", "qwen3-32b-fp8", "vLLM · Qwen3 32B"],
+    ["mlx", "gemma-3-27b-it", "MLX · Gemma 3 27B"],
+    ["foo2api", "model-max", "Foo · Model Max"],
+    ["provider-plan", "test-pro", "Provider Test Pro"],
+    ["custom-proxy", "model-mini", "Custom Model Mini"],
+  ];
+  for (const [provider, model, expected] of cases) {
+    const input = { ...base, providers: [], provider, model };
+    const pill = resolvePillPresentation(input);
+    assert.equal(pill.label, expected, provider + "/" + model + " got " + pill.label);
+    assert.ok(Array.from(pill.label).length <= 17);
+    assert.equal(pill.title, activeModelDisplay(input).combined);
+  }
 });
 
 test("active pill shows both provider and friendly model alias", () => {
@@ -103,7 +179,7 @@ test("active pill shows both provider and friendly model alias", () => {
 });
 
 test("opencode sub-providers show the upstream provider name with compact model labels", () => {
-  const aiStudio = resolvePillPresentation({ ...base, provider: "opencode", model: "aistudio2api/gemini-4-neon" });
+  const aiStudio = resolvePillPresentation({ ...base, provider: "opencode", model: "ai-studio-proxy/gemini-4-neon" });
   assert.equal(aiStudio.label, "AIS · G4 Neon");
   assert.equal(aiStudio.title, "AI Studio · Gemini 4 Neon");
   assert.equal(aiStudio.iconKind, "default");
@@ -112,18 +188,18 @@ test("opencode sub-providers show the upstream provider name with compact model 
   assert.equal(googleAi.label, "G-AI · G4 Neon");
   assert.equal(googleAi.title, "Google AI · Gemini 4 Neon (Ultra Plan)");
 
-  const strata = resolvePillPresentation({ ...base, provider: "opencode", model: "strata/qwen4-35b-a3b-unbound-ultra" });
-  assert.equal(strata.label, "Strata · Qwen4");
-  assert.match(strata.title, /^Strata · Qwen4 35B/);
+  const engine = resolvePillPresentation({ ...base, provider: "opencode", model: "engine/qwen4-35b-a3b-instruct-q4_k_m" });
+  assert.equal(engine.label, "Engine Qwen4 35B");
+  assert.match(engine.title, /^Engine · Qwen4 35B/);
 
   // Works cleanly before the catalog loads as well.
   const uncatalogued = resolvePillPresentation({
     ...base,
     providers: [],
     provider: "opencode",
-    model: "strata/qwen4-35b-a3b-instruct",
+    model: "engine/qwen4-35b-a3b-instruct",
   });
-  assert.equal(uncatalogued.label, "Strata · Qwen4");
+  assert.equal(uncatalogued.label, "Engine Qwen4 35B");
 
   const openRouter = resolvePillPresentation({
     ...base,
@@ -131,13 +207,14 @@ test("opencode sub-providers show the upstream provider name with compact model 
     provider: "openrouter",
     model: "anthropic/claude-sonnet-4",
   });
-  assert.equal(openRouter.label, "Claude Sonnet 4");
+  assert.equal(openRouter.label, "OR · Sonnet 4");
+  assert.equal(openRouter.title, "OpenRouter · Anthropic · Claude Sonnet 4");
 });
 
-test("dots, codex, and single-word variant labels format cleanly", () => {
-  const dots = resolvePillPresentation({ ...base, provider: "dots", model: "gpt-6.3-astra-persistent" });
-  assert.equal(dots.label, "Dots · 6.3 Astra");
-  assert.equal(dots.title, "Dots · GPT-6.3 Astra (Persistent · Pool)");
+test("pool, codex, and single-word variant labels format cleanly", () => {
+  const pool = resolvePillPresentation({ ...base, provider: "pool", model: "gpt-6.3-astra-persistent" });
+  assert.equal(pool.label, "Pool · 6.3 Astra");
+  assert.equal(pool.title, "Pool · GPT-6.3 Astra (Persistent · Pool)");
 
   const codex = resolvePillPresentation({ ...base, provider: "codex", model: "gpt-6.3-astra" });
   assert.equal(codex.label, "Codex · 6.3 Astra");
@@ -193,12 +270,12 @@ test("mergeAgentRoute falls back cleanly when useAgent returns null or missing f
   assert.deepEqual(
     mergeAgentRoute(
       { provider: null, model: null, source: null },
-      { provider: "antigravity", model: "gemini-4-neon", routedFrom: "opencode::aistudio2api/gemini-4-neon" },
+      { provider: "antigravity", model: "gemini-4-neon", routedFrom: "opencode::ai-studio-proxy/gemini-4-neon" },
     ),
     {
       provider: "antigravity",
       model: "gemini-4-neon",
-      source: "opencode::aistudio2api/gemini-4-neon",
+      source: "opencode::ai-studio-proxy/gemini-4-neon",
     },
   );
 
@@ -206,9 +283,9 @@ test("mergeAgentRoute falls back cleanly when useAgent returns null or missing f
   assert.deepEqual(
     mergeAgentRoute(
       { provider: "opencode", model: null, source: null },
-      { provider: "opencode", model: "aistudio2api/gemini-4-neon", routedFrom: null },
+      { provider: "opencode", model: "ai-studio-proxy/gemini-4-neon", routedFrom: null },
     ),
-    { provider: "opencode", model: "aistudio2api/gemini-4-neon", source: null },
+    { provider: "opencode", model: "ai-studio-proxy/gemini-4-neon", source: null },
   );
 
   // Live reactive values win over stale fallback and never mix models across providers.

@@ -32,12 +32,12 @@ test("getAgentRouteRpc validates inputs and nullable route outputs", () => {
   assert.deepEqual(
     getAgentRouteRpc.output.parse({
       provider: "opencode",
-      model: "aistudio2api/gemini-4-neon",
+      model: "example-proxy/gemini-4-neon",
       routedFrom: "antigravity::gemini-4-neon",
     }),
     {
       provider: "opencode",
-      model: "aistudio2api/gemini-4-neon",
+      model: "example-proxy/gemini-4-neon",
       routedFrom: "antigravity::gemini-4-neon",
     },
   );
@@ -50,7 +50,7 @@ test("readAgentRoute prefers runtimeInfo.model and reads routedFrom metadata", a
       provider: "antigravity",
       model: null,
       runtimeInfo: { provider: "antigravity", sessionId: "s1", model: "gemini-4-neon" },
-      metadata: { [METADATA_NS + "routedFrom"]: "opencode::aistudio2api/gemini-4-neon" },
+      metadata: { [METADATA_NS + "routedFrom"]: "opencode::example-proxy/gemini-4-neon" },
     }),
     project: null,
   }));
@@ -59,7 +59,7 @@ test("readAgentRoute prefers runtimeInfo.model and reads routedFrom metadata", a
   assert.deepEqual(route, {
     provider: "antigravity",
     model: "gemini-4-neon",
-    routedFrom: "opencode::aistudio2api/gemini-4-neon",
+    routedFrom: "opencode::example-proxy/gemini-4-neon",
   });
   assert.deepEqual(getAgentRouteRpc.output.parse(route), route);
 });
@@ -69,7 +69,7 @@ test("readAgentRoute preserves sub-provider prefix when runtimeInfo only echoes 
     agent: mock<PaseoAgent>({
       id: "agent-2",
       provider: "opencode",
-      model: "aistudio2api/gemini-4-neon",
+      model: "example-proxy/gemini-4-neon",
       runtimeInfo: { provider: "opencode", sessionId: "s2", model: "gemini-4-neon" },
       metadata: {},
     }),
@@ -78,7 +78,7 @@ test("readAgentRoute preserves sub-provider prefix when runtimeInfo only echoes 
 
   assert.deepEqual(await readAgentRoute(paseo, "agent-2"), {
     provider: "opencode",
-    model: "aistudio2api/gemini-4-neon",
+    model: "example-proxy/gemini-4-neon",
     routedFrom: null,
   });
 });
@@ -170,7 +170,7 @@ test("index.server registers getAgentRouteRpc and serves live agent routes", asy
       provider: "antigravity",
       model: null,
       runtimeInfo: { provider: "antigravity", sessionId: "s-bot", model: "gemini-4-neon" },
-      metadata: { [METADATA_NS + "routedFrom"]: "opencode::google-ai-plan/gemini-4-neon" },
+      metadata: { [METADATA_NS + "routedFrom"]: "opencode::provider-plan/gemini-4-neon" },
     }),
     project: null,
   }));
@@ -179,6 +179,6 @@ test("index.server registers getAgentRouteRpc and serves live agent routes", asy
   assert.deepEqual(getAgentRouteRpc.output.parse(result), {
     provider: "antigravity",
     model: "gemini-4-neon",
-    routedFrom: "opencode::google-ai-plan/gemini-4-neon",
+    routedFrom: "opencode::provider-plan/gemini-4-neon",
   });
 });

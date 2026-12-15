@@ -2,7 +2,9 @@ import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import test from "node:test";
+import { findSvgIconProblem } from "@getpaseo/plugin";
 import ts from "typescript";
+import { HOTSWAP_ICON } from "../shared/brand-icon";
 
 // Check actual import bindings without mounting a native sheet in Node.
 async function screen(name: string) {
@@ -56,10 +58,10 @@ test("i18n en and ko include per-window labels and tooltip hints", async () => {
   const { messages } = await import("../client/i18n.js");
   for (const lang of ["en", "ko"] as const) {
     const t = messages.resources[lang] as typeof messages.resources.en;
-    assert.ok(t.health.window["5h"]);
-    assert.ok(t.health.window.daily);
-    assert.ok(t.health.window.weekly);
-    assert.ok(t.health.window.monthly);
+    assert.ok(t.health.quotaWindow["5h"]);
+    assert.ok(t.health.quotaWindow.daily);
+    assert.ok(t.health.quotaWindow.weekly);
+    assert.ok(t.health.quotaWindow.monthly);
     assert.ok(t.health.windowReset);
     assert.ok(t.tier.policyHint);
     assert.ok(t.model.healthUrlHint);
@@ -129,45 +131,22 @@ test("active model display defaults on and exposes a localized setting", async (
   }
 });
 
-test("RouterPill uses safe Lucide string icons on ComposerPill and resilient agent route fallback", async () => {
+test("the theme-aware HotSwap mark passes Paseo SVG validation", () => {
+  assert.equal(findSvgIconProblem(HOTSWAP_ICON.svg), null);
+  assert.match(HOTSWAP_ICON.svg, /viewBox="0 0 24 24"/);
+  assert.match(HOTSWAP_ICON.svg, /currentColor/);
+});
+
+test("RouterPill uses the brand mark, status icons and resilient agent route fallback", async () => {
   const ast = await screen("RouterPill");
   const source = ast.getText();
   assert.match(source, /\bgetAgentRouteRpc\b/);
   assert.match(source, /agent\?\.metadata\?\.\[/);
   assert.match(source, /alwaysShowActiveModel \?\? true/);
-
-  let foundRouterPill = false;
-  let foundComposerPill = false;
-  const allowedIcons = new Set(["Shuffle", "Clock", "Cpu"]);
-  const collectStrings = (node: ts.Node, out: Set<string>) => {
-    if (ts.isStringLiteral(node)) out.add(node.text);
-    ts.forEachChild(node, child => collectStrings(child, out));
-  };
-
-  function inspect(node: ts.Node) {
-    if (ts.isFunctionDeclaration(node) && node.name?.text === "RouterPill") {
-      foundRouterPill = true;
-      const bodyText = node.getText(ast);
-      assert.doesNotMatch(bodyText, /\bProviderIcon\b/);
-      assert.doesNotMatch(bodyText, /\bPluginIconProps\b/);
-      const iconDecl = node.body?.statements.find(
-        stmt => ts.isVariableStatement(stmt) && stmt.declarationList.declarations.some(d => d.name.getText(ast) === "icon"),
-      );
-      assert.ok(iconDecl, "RouterPill should define icon from pure Lucide names");
-      const iconLiterals = new Set<string>();
-      collectStrings(iconDecl, iconLiterals);
-      assert.ok(iconLiterals.size >= 3);
-      for (const value of iconLiterals) {
-        if (value === "routed" || value === "cooling") continue;
-        assert.ok(allowedIcons.has(value), `Unexpected ComposerPill icon literal: ${value}`);
-      }
-    }
-    if (ts.isJsxSelfClosingElement(node) && node.tagName.getText(ast) === "ComposerPill") {
-      foundComposerPill = true;
-    }
-    ts.forEachChild(node, inspect);
-  }
-  inspect(ast);
-  assert.ok(foundRouterPill);
-  assert.ok(foundComposerPill);
+  const router = ast.statements.filter(ts.isFunctionDeclaration).find(fn => fn.name?.text === "RouterPill");
+  assert.ok(router);
+  const body = router.getText(ast);
+  assert.doesNotMatch(body, /\bProviderIcon\b/);
+  assert.match(body, /const icon = pill\.iconKind === "routed"\s*\? "Shuffle"\s*: pill\.iconKind === "cooling"\s*\? "Clock"\s*: HOTSWAP_ICON/);
+  assert.match(body, /<ComposerPill\s+icon=\{icon\}/);
 });

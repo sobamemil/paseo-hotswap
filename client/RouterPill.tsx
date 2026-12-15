@@ -5,6 +5,7 @@ import {
   type PluginComposerPillItemProps, type PluginComposerPillPopoverProps,
 } from "@getpaseo/plugin/client";
 import { ComposerPill, Icon, ProviderIcon, useToast } from "@getpaseo/plugin/client/ui";
+import { HOTSWAP_ICON } from "../shared/brand-icon";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { changesSubscription, clearCooldownRpc, getAgentRouteRpc, getCatalogRpc, getStateRpc } from "../shared/rpc";
 import { METADATA_NS, PLUGIN_ID } from "../shared/constants";
@@ -214,7 +215,7 @@ export function RouterPill({ agentId, host, openPopover }: PluginComposerPillIte
     routedLabel: t("pill.routed"), coolingLabel: t("pill.modelCooling"), titleLabel: t("pill.title"),
   });
   if (!pill.visible) return null;
-  const icon = pill.iconKind === "routed" ? "Shuffle" : pill.iconKind === "cooling" ? "Clock" : "Cpu";
+  const icon = pill.iconKind === "routed" ? "Shuffle" : pill.iconKind === "cooling" ? "Clock" : HOTSWAP_ICON;
   return (
     <ComposerPill icon={icon} label={pill.label} title={pill.title} onPress={() => openPopover(RouterPopover)} />
   );

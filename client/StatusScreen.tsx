@@ -68,7 +68,7 @@ export function formatWindowLabel(
   t: Translate,
 ): string {
   if (win.kind === "other") return win.shortLabel;
-  return t(`health.window.${win.kind}`);
+  return t(`health.quotaWindow.${win.kind}`);
 }
 
 export function formatResetShort(resetsAt: string | null): string {

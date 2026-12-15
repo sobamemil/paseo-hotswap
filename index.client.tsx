@@ -1,6 +1,7 @@
 import { Text } from "react-native";
 import { useSettings, useTranslation, type PluginClientContext, type PluginSidebarItemProps } from "@getpaseo/plugin/client";
 import { SidebarRow } from "@getpaseo/plugin/client/ui";
+import { HOTSWAP_ICON } from "./shared/brand-icon";
 import { RouterPill, useCatalog, useRouterState } from "./client/RouterPill";
 import { RouterSettingsScreen } from "./client/SettingsScreen";
 import { RouterStatusScreen } from "./client/StatusScreen";
@@ -35,7 +36,7 @@ function HotSwapSidebar({ host, theme, currentScreen, openScreen }: PluginSideba
     }),
   );
   return (
-    <SidebarRow label={t("sidebar.label")} icon="Shuffle" active={currentScreen?.screenId === "status"}
+    <SidebarRow label={t("sidebar.label")} icon={HOTSWAP_ICON} active={currentScreen?.screenId === "status"}
       onPress={() => openScreen({ screenId: "status" })}
       trailing={hasExhaustedTier ? (
         <Text accessibilityLabel={t("tier.noAvailable")}
@@ -52,7 +53,7 @@ function HotSwapSidebar({ host, theme, currentScreen, openScreen }: PluginSideba
 export default function contribute(client: PluginClientContext) {
   const removers = [
     client.addSettingsScreen({
-      id: "router", title: messages.message("settings.title"), icon: "Shuffle",
+      id: "router", title: messages.message("settings.title"), icon: HOTSWAP_ICON,
       Component: props => <RouterSettingsScreen {...props} openScreen={input => client.openScreen(input)} />,
     }),
     client.addScreen({
@@ -66,7 +67,7 @@ export default function contribute(client: PluginClientContext) {
       id: "model-router", title: messages.message("sidebar.label"), Component: HotSwapSidebar,
     }),
     client.addCommandCenterItem({
-      id: "open-model-router", context: "global", title: messages.message("command.openStatus"), icon: "Shuffle",
+      id: "open-model-router", context: "global", title: messages.message("command.openStatus"), icon: HOTSWAP_ICON,
       keywords: ["HotSwap", "라우터", "모델", "쿨다운", "failover"],
       onSelect: context => context.openScreen({ screenId: "status" }),
     }),
