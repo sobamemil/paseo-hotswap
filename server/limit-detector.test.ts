@@ -234,3 +234,15 @@ for (const text of ["Error: 402: anything", "Error: the status code 402 is retur
       turnItems: [reply] })?.reason, "spend_cap");
   });
 }
+
+for (const [message, reason] of [
+  ["Usage balance\nexhausted", "spend_cap"],
+  ["Quota\nexceeded", "quota_exhausted"],
+  ["unknown model key MODEL_PLACEHOLDER_M535:\nmodel not found", "provider_unreachable"],
+] as const) {
+  test("normalize wrapped failure phrase for " + reason, () => {
+    assert.equal(failed(message)?.reason, reason);
+    assert.equal(completed({ type: "error", message })?.reason, reason);
+    assert.equal(completed({ type: "assistant_message", text: message })?.reason, reason);
+  });
+}

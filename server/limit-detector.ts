@@ -89,7 +89,7 @@ const patterns: [LimitReason, RegExp][] = [
   ["quota_exhausted", /\b(?:quota (?:has been )?(?:reached|exceeded|exhausted)|exceeded (?:your )?(?:current |daily |monthly )?quota|resource exhausted|usage limit (?:reached|exceeded)|(?:5|five) ?(?:hours?|h) (?:usage )?limit|you(?:['’]?ve| have)? (?:hit|reached) your (?:usage |session |daily |5 hour |five hour )?limit)\b/i],
   ["rate_limit", /\b(?:rate limit(?:ed|ing)?|too many requests|429)\b/i],
   ["provider_overload", /\b(?:overloaded|529|503|service unavailable|temporarily unavailable|(?:at |over )?capacity)\b/i],
-  ["provider_unreachable", /\b(?:ECONNREFUSED|ENOTFOUND|ETIMEDOUT|socket hang up|unresponsive acp process|failed to connect|unknown model key [^:\n]{1,200}: model not found)\b/i],
+  ["provider_unreachable", /\b(?:ECONNREFUSED|ENOTFOUND|ETIMEDOUT|socket hang up|unresponsive acp process|failed to connect|unknown model key [^:]{1,200}: model not found)\b/i],
 ];
 
 // Without an error event, require an explicit error prefix or a provider notice.
@@ -97,8 +97,9 @@ const patterns: [LimitReason, RegExp][] = [
 const stopNotice = /^(?:\[System Error\]|Error:|unknown model key [\w.-]{1,200}: model not found|(?:Usage )?balance exhausted|You(?:['’]?ve| have)\s+(?:hit|reached)|(?:Monthly|Weekly|Daily|Session|Usage|Rate)\s+(?:allowance|limit|quota)|Quota\s+(?:exceeded|reached|exhausted)|Too many requests|Service unavailable|Temporarily unavailable|Overloaded|Insufficient quota|Credit balance|Spending cap|Budget\s+(?:reached|exceeded|exhausted))(?=$|[\s.,:!(])/i;
 
 function isStopNotice(text: string) {
-  const message = text.trim();
-  if (message.length > 500 || message.includes("```")) return false;
+  const trimmed = text.trim();
+  if (trimmed.length > 500 || trimmed.includes("```")) return false;
+  const message = trimmed.replace(/\s+/g, " ");
   const prefix = stopNotice.exec(message)?.[0];
   if (!prefix) return false;
   const rest = message.slice(prefix.length);
@@ -141,7 +142,7 @@ export function detectLimitFailure(params: {
   }
   // Completed notices can supply explicit failure phrases, but never a payment status.
   const raw = (notice ? [...errorSignals, notice] : errorSignals).join("\n");
-  const normalized = raw.replace(/[_-]+/g, " ").replace(/[^\S\n]+/g, " ");
+  const normalized = raw.replace(/[_-]+/g, " ").replace(/\s+/g, " ");
   if (contextError.test(normalized)) return null;
   for (const [reason, pattern] of patterns) {
     if (reason === "provider_overload" && !includeOverload) continue;
