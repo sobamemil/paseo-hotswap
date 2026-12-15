@@ -1690,3 +1690,43 @@ for (const elapsed of [1500, 1600, 6000]) {
     }
   });
 }
+
+test("refuse is opt-in and persists in tier settings", async t => {
+  const { settings } = await fixture(t);
+  assert.equal(settings.tiers[0].onAllExhausted, "keep_original");
+  settings.tiers[0].onAllExhausted = "refuse";
+  assert.equal(RouterSettingsSchema.parse(settings).tiers[0].onAllExhausted, "refuse");
+});
+
+for (const scenario of ["cooldown", "usage", "unknown", "fallback"]) {
+  test("refuse blocks exhausted creation and reports reset from " + scenario, async t => {
+    const { settings, services, invoke, store, dir } = await fixture(t);
+    const tier = settings.tiers[0];
+    tier.onAllExhausted = "refuse";
+    if (scenario === "fallback") {
+      settings.tiers.push({ ...tier, id: "last", name: "Last", candidates: tier.candidates.splice(1) });
+      tier.onAllExhausted = "fallback_tier";
+      tier.fallbackTierId = "last";
+    }
+    const earliest = new Date(Date.now() + 60_000);
+    const later = new Date(Date.now() + 120_000);
+    if (scenario !== "unknown") {
+      await store.setCooldown({ provider: "alpha", model: "m1", reason: "manual", detail: "test",
+        expiresAt: scenario === "usage" ? later : earliest });
+    }
+    services.usageReader.assess = async () => ({
+      exhausted: true, remainingPct: 0, detail: "exhausted",
+      resetsAt: scenario === "unknown" ? null : (scenario === "usage" ? earliest : later).toISOString(),
+    });
+    await assert.rejects(invoke("agent.create.before", {
+      request: { workspaceId: null, config: { provider: "alpha", model: "m1", cwd: dir, systemPrompt: "test" } },
+    }), (error: Error) => {
+      assert.match(error.message, /Demo/);
+      if (scenario === "fallback") assert.match(error.message, /Last/);
+      if (scenario === "unknown") assert.match(error.message, /reset.*unknown/i);
+      else assert(error.message.includes(earliest.toISOString()), error.message);
+      return true;
+    });
+    await eventually(() => store.listHistory().some(row => row.kind === "preflight_refused"));
+  });
+}

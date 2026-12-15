@@ -524,12 +524,13 @@ export function RouterSettingsScreen({ host, layout, theme, openScreen }: Settin
                           <SettingsSelect label={t("tier.policy")} value={tier.onAllExhausted}
                             options={[
                               { value: "keep_original", label: t("tier.keep") },
+                              { value: "refuse", label: t("tier.refuse") },
                               { value: "fallback_tier", label: t("tier.fallback") },
-                            ].filter(option => others.length > 0 || option.value === "keep_original" || option.value === tier.onAllExhausted)}
+                            ].filter(option => others.length > 0 || option.value !== "fallback_tier" || option.value === tier.onAllExhausted)}
                             disabled={busy || tier.localOnly}
                             onValueChange={value => changeTier(tier.id, value === "fallback_tier"
                               ? { onAllExhausted: value, fallbackTierId: others[0]?.id ?? null }
-                              : { onAllExhausted: "keep_original", fallbackTierId: null })} />
+                              : { onAllExhausted: value === "refuse" ? "refuse" : "keep_original", fallbackTierId: null })} />
                         </OptionWithHelp>
                         {tier.onAllExhausted === "fallback_tier" && (
                           <SettingsSelect label={t("tier.target")} value={tier.fallbackTierId ?? ""}

@@ -213,7 +213,8 @@ export async function evaluateRoute(input: RouteContext & {
     const fallbackId: string = tier.fallbackTierId;
     tier = settings.tiers.find(t => t.id === fallbackId);
   }
-  return { action: "exhausted", tier: initial, target: null, reason: "No healthy candidates available", checked };
+  return { action: "exhausted", tier: tier?.onAllExhausted === "refuse" ? tier : initial,
+    target: null, reason: "No healthy candidates available", checked };
 }
 
 export async function evaluateAllTiersHealth(ctx: RouteContext): Promise<Record<string, CandidateHealth[]>> {

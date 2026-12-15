@@ -22,7 +22,7 @@ export const RouteCandidateSchema = z.object({
 
 export type RouteCandidate = z.infer<typeof RouteCandidateSchema>;
 
-export const OnAllExhaustedSchema = z.enum(["keep_original", "fallback_tier"]);
+export const OnAllExhaustedSchema = z.enum(["keep_original", "fallback_tier", "refuse"]);
 export type OnAllExhausted = z.infer<typeof OnAllExhaustedSchema>;
 
 export const ModelTierSchema = z.object({
@@ -77,6 +77,7 @@ export const LegacyRoutingEventKindSchema = z.enum([
 
 export const RoutingEventKindSchema = z.enum([
   ...LegacyRoutingEventKindSchema.options,
+  "preflight_refused",
   "midflight_exhausted",
   "quota_recovered",
   "priority_failback",

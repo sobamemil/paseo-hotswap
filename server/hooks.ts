@@ -2,7 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import type { PaseoApi } from "@getpaseo/client";
 import type { PluginHookEvents, PluginHookRequests, PluginServerContext } from "@getpaseo/plugin/server";
 import type { RouterSettings } from "../shared/settings";
-import { candidateKey } from "../shared/types";
+import { candidateKey, type CandidateHealth } from "../shared/types";
 import { buildCatalog } from "./catalog";
 import {
   appendNotice, executeMidflightHandoff, NS, readValidatedFailbackContext, redactSecrets, relayHandoffResultToParent,
@@ -22,6 +22,21 @@ export interface HookServices extends RoutingServices {
   getSettings(): Promise<RouterSettings>;
   recovery?: RecoveryScheduler;
   systemPrompts?: Map<string, string>;
+}
+
+class PreflightRefusal extends Error {}
+
+function resetMessage(checked: CandidateHealth[]) {
+  const now = Date.now();
+  let earliest = Infinity;
+  for (const candidate of checked) {
+    const windows = candidate.usageWindows?.filter(window => window.exhausted) ?? [];
+    for (const value of [candidate.cooldownExpiresAt, ...windows.map(window => window.resetsAt)]) {
+      const time = value ? Date.parse(value) : NaN;
+      if (time > now && time < earliest) earliest = time;
+    }
+  }
+  return Number.isFinite(earliest) ? "Earliest reset at " + new Date(earliest).toISOString() : "Reset time unknown";
 }
 
 function defaultModel(catalog: Awaited<ReturnType<typeof buildCatalog>>, provider: string) {
@@ -109,7 +124,7 @@ export function registerHooks(
       settings, store, healthProber, usageReader, catalog, paseo, cwd,
     });
     return { decision, fromKey: candidateKey(provider, model),
-      originalTierId: findTierForRequest(settings.tiers, provider, model, catalog)?.id };
+      originalTier: findTierForRequest(settings.tiers, provider, model, catalog) };
   }
 
   async function before(request: BeforeCreate, paseo: PaseoApi, signal: AbortSignal) {
@@ -143,6 +158,15 @@ export function registerHooks(
       const { target, action, tier } = decision;
       const details = { fromKey, tierId: tier?.id ?? null, reason: redactSecrets(decision.reason),
         agentId: null, replacementAgentId: null };
+      if (action === "exhausted" && tier?.onAllExhausted === "refuse") {
+        const origin = result.originalTier;
+        const name = origin && origin.id !== tier.id ? origin.name + " → " + tier.name : tier.name;
+        const message = "No model available in " + name + ". " + resetMessage(decision.checked) + ".";
+        const pendingId = cached?.metadata?.[NS + "pendingId"];
+        if (typeof pendingId === "string") pending.delete(pendingId);
+        background(() => store.recordEvent({ ...details, kind: "preflight_refused", toKey: null }));
+        throw new PreflightRefusal(message);
+      }
       if (action === "exhausted") {
         background(() => store.recordEvent({ ...details, kind: "preflight_exhausted", toKey: null }));
         return cached;
@@ -156,12 +180,13 @@ export function registerHooks(
         delete config.featureValues;
       }
       const metadata = { ...(cached ?? request).metadata, [NS + "routedFrom"]: fromKey, [NS + "routedTo"]: toKey,
-        [NS + "visited"]: [fromKey, toKey], [NS + "tierId"]: result.originalTierId ?? details.tierId,
+        [NS + "visited"]: [fromKey, toKey], [NS + "tierId"]: result.originalTier?.id ?? details.tierId,
         ...(tier?.name ? { [NS + "tierName"]: tier.name } : {}),
         [NS + "reason"]: details.reason };
       background(() => store.recordEvent({ ...details, kind: "preflight_reroute", toKey }));
       return { ...request, config, metadata };
-    } catch {
+    } catch (error) {
+      if (error instanceof PreflightRefusal) throw error;
       return disposed || signal.aborted ? undefined : cached;
     } finally {
       if (timer) clearTimeout(timer);

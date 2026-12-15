@@ -337,7 +337,7 @@ function SimulatorPanel({ providers, colors, compact }: { providers: CatalogProv
 }
 
 function eventIcon(kind: RoutingEventKind, reason: string): { name: string; tone: "muted" | "warning" | "success" | "accent" } {
-  if (kind === "preflight_exhausted" || kind === "midflight_exhausted") return { name: "ShieldAlert", tone: "warning" };
+  if (kind === "preflight_refused" || kind === "preflight_exhausted" || kind === "midflight_exhausted") return { name: "ShieldAlert", tone: "warning" };
   if (kind === "cooldown_recorded") return { name: "Clock", tone: "warning" };
   if (kind === "cooldown_cleared" || kind === "quota_recovered" || kind === "priority_failback") return { name: "CheckCircle2", tone: "success" };
   if (kind === "handoff_relayed") {

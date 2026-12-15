@@ -430,3 +430,13 @@ test("archiveSupersededSession defaults on, wires direct timeline navigation and
     assert.doesNotMatch(archiveSupersededSessionHint, /[—;~]|<\/?(?:del|s)>/u);
   }
 });
+
+test("settings offer refusal with English and Korean labels", async () => {
+  const ast = await screen("SettingsScreen");
+  assert.match(ast.text, /value: "refuse", label: t\("tier.refuse"\)/);
+  const { messages } = await import("../client/i18n.js");
+  for (const lang of ["en", "ko"] as const) {
+    const t = messages.resources[lang] as typeof messages.resources.en;
+    assert.ok(t.tier.refuse);
+  }
+});
