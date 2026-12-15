@@ -1899,3 +1899,19 @@ test("midflight probes an unverified backup even when preflight would refuse", a
   assert.deepEqual(created.map(item => item.config.provider), ["beta/m2"]);
   assert.equal(store.listHistory().some(row => row.kind === "midflight_exhausted"), false);
 });
+
+test("preflight warms once after a disabled first call and concurrent re-enable", async t => {
+  const { services, settings, invoke, agent } = await fixture(t);
+  const usage = t.mock.method(services.usageReader, "assess");
+  const catalog = t.mock.method(services.healthProber, "getCatalogProviders");
+  settings.preflightEnabled = false;
+  await invoke("agent.create.after", { agent });
+  await flushPreflight();
+  assert.equal(usage.mock.callCount(), 0);
+  assert.equal(catalog.mock.callCount(), 0);
+  settings.preflightEnabled = true;
+  await Promise.all([invoke("agent.create.after", { agent }), invoke("agent.create.after", { agent })]);
+  await flushPreflight();
+  assert.equal(usage.mock.callCount(), 1);
+  assert.equal(catalog.mock.callCount(), 1);
+});

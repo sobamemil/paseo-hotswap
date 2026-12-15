@@ -75,10 +75,10 @@ export function createPreflightWarmer({ getSettings, healthProber, usageReader }
   let started = false;
   return (paseo: PaseoApi, cwd?: string) => {
     if (started) return;
-    started = true;
     background(async () => {
       const settings = await getSettings();
-      if (!settings.enabled || !settings.preflightEnabled) return;
+      if (started || !settings.enabled || !settings.preflightEnabled) return;
+      started = true;
       background(() => healthProber.getCatalogProviders(paseo, { cwd }));
       // One assessment populates the shared usage snapshot for all providers.
       const first = settings.tiers.flatMap(tier => tier.candidates).find(c => c.enabled);
