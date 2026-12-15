@@ -9,6 +9,8 @@ type ActiveModel = {
 type PillInput = ActiveModel & {
   source: unknown;
   isCurrentModelCooling: boolean;
+  isRunning?: boolean;
+  runningLabel: string;
   alwaysShow: boolean;
   routedLabel: string;
   coolingLabel: string;
@@ -16,12 +18,14 @@ type PillInput = ActiveModel & {
 };
 
 export interface LiveAgentRoute {
+  status?: string | null;
   provider: string | null | undefined;
   model: string | null | undefined;
   source: unknown;
 }
 
 export interface FallbackAgentRoute {
+  status?: string | null;
   provider: string | null;
   model: string | null;
   routedFrom: string | null;
@@ -233,7 +237,8 @@ export function mergeAgentRoute(live: LiveAgentRoute, fallback?: FallbackAgentRo
   const fallbackSource = typeof fallback?.routedFrom === "string" && fallback.routedFrom.trim()
     ? fallback.routedFrom.trim()
     : null;
-  return { provider, model, source: liveSource || fallbackSource };
+  const status = live.status || fallback?.status || null;
+  return { provider, model, source: liveSource || fallbackSource, status };
 }
 
 /** Share the same readable provider and model identity between the composer pill and its popover. */
@@ -355,12 +360,13 @@ export function resolvePillPresentation(input: PillInput) {
   const { source, isCurrentModelCooling, alwaysShow, routedLabel, coolingLabel, titleLabel } = input;
   const { providerLabel, modelLabel, combined } = activeModelDisplay(input);
   const compact = compactPillLabel(providerLabel, modelLabel);
-  const iconKind = source ? "routed" : isCurrentModelCooling ? "cooling" : "default";
-  const status = source ? routedLabel : isCurrentModelCooling ? coolingLabel : "";
+  const iconKind = input.isRunning ? "running" : source ? "routed" : isCurrentModelCooling ? "cooling" : "default";
+  const routeLabel = source ? routedLabel : isCurrentModelCooling ? coolingLabel : "";
+  const status = input.isRunning ? joinIdentity(input.runningLabel, routeLabel) : routeLabel;
   return {
     visible: iconKind !== "default" || (alwaysShow && Boolean(compact)),
     iconKind,
-    label: compact || status,
+    label: compact || routeLabel || status,
     title: joinIdentity(status, combined) || titleLabel,
   } as const;
 }

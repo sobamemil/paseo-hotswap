@@ -88,6 +88,7 @@ export const messages = defineTranslations({
       },
       pill: {
         title: "HotSwap status",
+        running: "Running",
         routed: "Switched",
         switchedAuto: "Switched automatically",
         modelCooling: "Paused",
@@ -388,6 +389,7 @@ export const messages = defineTranslations({
       },
       pill: {
         title: "HotSwap 상태",
+        running: "실행 중",
         routed: "자동 전환",
         switchedAuto: "다른 모델로 자동 전환됨",
         modelCooling: "일시 중지",

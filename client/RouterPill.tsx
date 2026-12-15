@@ -1,8 +1,8 @@
-import { useEffect, useState } from "react";
-import { Pressable, Text, View } from "react-native";
+import React, { useEffect, useState } from "react";
+import { Animated, Easing, Pressable, Text, View } from "react-native";
 import {
   useAgent, useRpc, useSettings, useSubscription, useTranslation,
-  type PluginComposerPillItemProps, type PluginComposerPillPopoverProps,
+  type PluginIconProps, type PluginComposerPillItemProps, type PluginComposerPillPopoverProps,
 } from "@getpaseo/plugin/client";
 import { ComposerPill, Icon, ProviderIcon, useToast } from "@getpaseo/plugin/client/ui";
 import { HOTSWAP_ICON } from "../shared/brand-icon";
@@ -59,14 +59,14 @@ export function useCatalog(hostId: string) {
   });
 }
 
-function useAgentRoute(agentId: string, hostId: string, dashboard = false) {
+function useAgentRoute(agentId: string, hostId: string, liveStatus: string | null, dashboard: boolean) {
   const getAgentRoute = useRpc(getAgentRouteRpc);
   return useQuery({
     queryKey: [...routerKey(hostId), "agent-route", agentId],
     queryFn: () => getAgentRoute({ agentId }),
     enabled: Boolean(agentId),
     staleTime: 15_000,
-    refetchInterval: dashboard ? 10_000 : 30_000,
+    refetchInterval: liveStatus === null ? 5_000 : dashboard ? 10_000 : 30_000,
     retry: 1,
     throwOnError: false,
   });
@@ -76,14 +76,16 @@ function useRoutingInfo(agentId: string, hostId: string, dashboard = false) {
   const liveProvider = useAgent(agentId, agent => agent?.provider ?? null);
   const liveModel = useAgent(agentId, agent => agent?.model ?? null);
   const liveSource = useAgent(agentId, agent => agent?.metadata?.[METADATA_NS + "routedFrom"] ?? null);
-  const agentRoute = useAgentRoute(agentId, hostId, dashboard);
-  const { provider, model, source } = mergeAgentRoute(
-    { provider: liveProvider, model: liveModel, source: liveSource },
+  const liveStatus = useAgent(agentId, agent => agent?.status ?? null);
+  const agentRoute = useAgentRoute(agentId, hostId, liveStatus, dashboard);
+  const { provider, model, source, status } = mergeAgentRoute(
+    { provider: liveProvider, model: liveModel, source: liveSource, status: liveStatus },
     agentRoute.data,
   );
   const { cooldowns, now } = useRouterState(hostId, dashboard);
   const catalog = useCatalog(hostId);
   const providers = Array.isArray(catalog.data?.providers) ? catalog.data.providers : [];
+  const isRunning = status === "running" || status === "initializing";
   const routed = Boolean(source);
   const currentKey = provider && model ? candidateKey(provider, model) : "";
   const currentCanonical = provider && model ? canonicalModelKey(providers, provider, model) : "";
@@ -99,6 +101,7 @@ function useRoutingInfo(agentId: string, hostId: string, dashboard = false) {
     source,
     providers,
     routed,
+    isRunning,
     currentCooldown,
     isCurrentModelCooling: Boolean(currentCooldown),
     count: cooldowns.length,
@@ -107,7 +110,7 @@ function useRoutingInfo(agentId: string, hostId: string, dashboard = false) {
 }
 
 function RouterPopover({ agentId, host, theme, layout, close, openScreen }: PluginComposerPillPopoverProps) {
-  const { provider, model, source, providers, routed, currentCooldown, count, now } = useRoutingInfo(agentId, host.id, true);
+  const { provider, model, source, providers, routed, isRunning, currentCooldown, count, now } = useRoutingInfo(agentId, host.id, true);
   const { t, locale } = useTranslation(messages);
   const { colors } = theme;
   const cache = useQueryClient();
@@ -127,12 +130,13 @@ function RouterPopover({ agentId, host, theme, layout, close, openScreen }: Plug
   const from = previous ? activeModelDisplay({ ...previous, providers }).combined : "";
   const current = activeModelDisplay({ provider, model, providers }).combined;
   const countdown = currentCooldown ? formatCountdown(currentCooldown.expiresAt, now, locale) : "";
-  const badgeText = routed
+  const routeBadge = routed
     ? t("pill.switchedAuto")
     : currentCooldown
       ? t(currentCooldown.reason === "manual" ? "cooldown.inlinePaused" : "cooldown.retryIn", { time: countdown })
       : "";
-  const badgeColor = routed ? colors.statusSuccess : colors.statusWarning;
+  const badgeText = [isRunning && t("pill.running"), routeBadge].filter(Boolean).join(" · ");
+  const badgeColor = isRunning ? colors.accent : routed ? colors.statusSuccess : colors.statusWarning;
   const metaText = currentCooldown
     ? [
       t(`reason.${currentCooldown.reason}`),
@@ -154,7 +158,7 @@ function RouterPopover({ agentId, host, theme, layout, close, openScreen }: Plug
             backgroundColor: colors.surface2, flexDirection: "row", alignItems: "center", gap: 6,
           }}>
             <View style={{ width: 6, height: 6, borderRadius: 3, backgroundColor: badgeColor }} />
-            <Text style={{ fontSize: 12, fontWeight: "600", color: badgeColor }}>{badgeText}</Text>
+            <Text style={{ fontSize: 12, fontWeight: "600", flexShrink: 1, color: badgeColor }}>{badgeText}</Text>
           </View>
         )}
         {!!current && (
@@ -205,18 +209,53 @@ function RouterPopover({ agentId, host, theme, layout, close, openScreen }: Plug
   );
 }
 
-export function RouterPill({ agentId, host, openPopover }: PluginComposerPillItemProps) {
-  const { provider, model, source, isCurrentModelCooling, providers } = useRoutingInfo(agentId, host.id);
+const PillAccentContext = React.createContext<string>("");
+
+function RunningPillIcon({ color }: PluginIconProps) {
+  const accent = React.useContext(PillAccentContext) || color;
+  const [progress] = useState(() => new Animated.Value(0));
+  useEffect(() => {
+    const animation = Animated.loop(Animated.timing(progress, {
+      toValue: 1, duration: 1000, easing: Easing.linear, useNativeDriver: false, isInteraction: false,
+    }));
+    animation.start();
+    return () => animation.stop();
+  }, [progress]);
+
+  const rotate = progress.interpolate({ inputRange: [0, 1], outputRange: ["0deg", "360deg"] });
+  const size = 14;
+  const dot = size * 0.42;
+  const ring = {
+    position: "absolute", width: size, height: size, borderRadius: size / 2, borderWidth: 1.5,
+  } as const;
+  return (
+    <View style={{ width: size, height: size, alignItems: "center", justifyContent: "center" }}>
+      <View style={{ ...ring, borderColor: accent, opacity: 0.22 }} />
+      <Animated.View style={{
+        ...ring, borderTopColor: accent, borderRightColor: accent,
+        borderBottomColor: "transparent", borderLeftColor: "transparent", transform: [{ rotate }],
+      }} />
+      <View style={{ width: dot, height: dot, borderRadius: dot / 2, backgroundColor: accent }} />
+    </View>
+  );
+}
+
+export function RouterPill({ agentId, host, theme, openPopover }: PluginComposerPillItemProps) {
+  const { provider, model, source, isRunning, isCurrentModelCooling, providers } = useRoutingInfo(agentId, host.id);
   const settings = useSettings(routerSettings);
   const alwaysShow = settings.status === "ready" ? (settings.values.alwaysShowActiveModel ?? true) : true;
   const { t } = useTranslation(messages);
   const pill = resolvePillPresentation({
-    provider, model, source, isCurrentModelCooling, providers, alwaysShow,
+    provider, model, source, isRunning, isCurrentModelCooling, providers, alwaysShow,
+    runningLabel: t("pill.running"),
     routedLabel: t("pill.routed"), coolingLabel: t("pill.modelCooling"), titleLabel: t("pill.title"),
   });
   if (!pill.visible) return null;
-  const icon = pill.iconKind === "routed" ? "Shuffle" : pill.iconKind === "cooling" ? "Clock" : HOTSWAP_ICON;
+  const icon = pill.iconKind === "running" ? RunningPillIcon
+    : pill.iconKind === "routed" ? "Shuffle" : pill.iconKind === "cooling" ? "Clock" : HOTSWAP_ICON;
   return (
-    <ComposerPill icon={icon} label={pill.label} title={pill.title} onPress={() => openPopover(RouterPopover)} />
+    <PillAccentContext.Provider value={theme.colors.accent}>
+      <ComposerPill icon={icon} label={pill.label} title={pill.title} onPress={() => openPopover(RouterPopover)} />
+    </PillAccentContext.Provider>
   );
 }

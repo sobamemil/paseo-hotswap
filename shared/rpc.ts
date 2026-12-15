@@ -30,6 +30,7 @@ export const getAgentRouteRpc = defineRpc({
     provider: z.string().nullable(),
     model: z.string().nullable(),
     routedFrom: z.string().nullable(),
+    status: z.string().nullable().default(null),
   }),
 });
 

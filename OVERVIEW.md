@@ -5,7 +5,7 @@ Order models in a group such as **Flagship**. HotSwap checks that order when a c
 ## What it does
 
 - **Automatic return after a quota reset**. By default, HotSwap rechecks higher-priority models for chats it previously switched. Once the current turn ends, it opens a continuation on the best available model and waits for your next message. You can disable **Return to higher-priority models** in settings.
-- **Active model pill**. The composer shows the active model by default, even before a switch. Labels use up to 17 characters. Hover for the full provider and model or open the popover to see the route and cooldown details. Switch and cooldown notices remain visible if you hide the normal pill.
+- **Active model pill**. The composer shows the active model by default, even before a switch. A rotating ring shows when the model is running. Labels use up to 17 characters. Hover for the full provider and model or open the popover to see the route and cooldown details. Switch and cooldown notices remain visible if you hide the normal pill.
 - **Timeline divider**. A single line shows the group, event, and route. It can wrap on narrow screens. A reason appears below when available.
 - **Skip unavailable models before starting**. Checks paused models, Paseo usage data, and optional local server health checks so new runs start on a healthy model.
 - **Continue interrupted chats in the same workspace**. Waits on the affected model after quota, rate, monthly limit, or overload errors and opens a continuation chat on the next model.

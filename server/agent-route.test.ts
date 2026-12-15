@@ -27,17 +27,19 @@ test("getAgentRouteRpc validates inputs and nullable route outputs", () => {
   assert.throws(() => getAgentRouteRpc.input.parse({ agentId: "" }));
   assert.deepEqual(
     getAgentRouteRpc.output.parse({ provider: null, model: null, routedFrom: null }),
-    { provider: null, model: null, routedFrom: null },
+    { provider: null, model: null, routedFrom: null, status: null },
   );
   assert.deepEqual(
     getAgentRouteRpc.output.parse({
       provider: "opencode",
       model: "example-proxy/gemini-4-neon",
+      status: "running",
       routedFrom: "antigravity::gemini-4-neon",
     }),
     {
       provider: "opencode",
       model: "example-proxy/gemini-4-neon",
+      status: "running",
       routedFrom: "antigravity::gemini-4-neon",
     },
   );
@@ -47,6 +49,7 @@ test("readAgentRoute prefers runtimeInfo.model and reads routedFrom metadata", a
   const paseo = makePaseo(async () => ({
     agent: mock<PaseoAgent>({
       id: "agent-1",
+      status: "running",
       provider: "antigravity",
       model: null,
       runtimeInfo: { provider: "antigravity", sessionId: "s1", model: "gemini-4-neon" },
@@ -59,6 +62,7 @@ test("readAgentRoute prefers runtimeInfo.model and reads routedFrom metadata", a
   assert.deepEqual(route, {
     provider: "antigravity",
     model: "gemini-4-neon",
+    status: "running",
     routedFrom: "opencode::example-proxy/gemini-4-neon",
   });
   assert.deepEqual(getAgentRouteRpc.output.parse(route), route);
@@ -80,6 +84,7 @@ test("readAgentRoute preserves sub-provider prefix when runtimeInfo only echoes 
     provider: "opencode",
     model: "example-proxy/gemini-4-neon",
     routedFrom: null,
+    status: null,
   });
 });
 
@@ -98,6 +103,7 @@ test("readAgentRoute falls back to configured model when runtimeInfo is absent",
     provider: "codex",
     model: "gpt-6.3-astra",
     routedFrom: null,
+    status: null,
   });
 });
 
@@ -107,6 +113,7 @@ test("readAgentRoute never throws on missing, archived, or rejected agent refres
     provider: null,
     model: null,
     routedFrom: null,
+    status: null,
   });
 
   const failing = makePaseo(async () => {
@@ -116,6 +123,7 @@ test("readAgentRoute never throws on missing, archived, or rejected agent refres
     provider: null,
     model: null,
     routedFrom: null,
+    status: null,
   });
 
   const syncThrow = mock<PaseoApi>({
@@ -129,6 +137,7 @@ test("readAgentRoute never throws on missing, archived, or rejected agent refres
     provider: null,
     model: null,
     routedFrom: null,
+    status: null,
   });
 });
 
@@ -167,6 +176,7 @@ test("index.server registers getAgentRouteRpc and serves live agent routes", asy
   const paseo = makePaseo(async () => ({
     agent: mock<PaseoAgent>({
       id: "bot-agent-1",
+      status: "initializing",
       provider: "antigravity",
       model: null,
       runtimeInfo: { provider: "antigravity", sessionId: "s-bot", model: "gemini-4-neon" },
@@ -179,6 +189,7 @@ test("index.server registers getAgentRouteRpc and serves live agent routes", asy
   assert.deepEqual(getAgentRouteRpc.output.parse(result), {
     provider: "antigravity",
     model: "gemini-4-neon",
+    status: "initializing",
     routedFrom: "opencode::provider-plan/gemini-4-neon",
   });
 });

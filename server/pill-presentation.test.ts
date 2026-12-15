@@ -49,6 +49,7 @@ const base = {
   isCurrentModelCooling: false,
   alwaysShow: true,
   providers: catalog,
+  runningLabel: "Running",
   routedLabel: "Switched",
   coolingLabel: "Paused",
   titleLabel: "HotSwap",
@@ -270,11 +271,12 @@ test("mergeAgentRoute falls back cleanly when useAgent returns null or missing f
   assert.deepEqual(
     mergeAgentRoute(
       { provider: null, model: null, source: null },
-      { provider: "antigravity", model: "gemini-4-neon", routedFrom: "opencode::ai-studio-proxy/gemini-4-neon" },
+      { provider: "antigravity", model: "gemini-4-neon", status: "running", routedFrom: "opencode::ai-studio-proxy/gemini-4-neon" },
     ),
     {
       provider: "antigravity",
       model: "gemini-4-neon",
+      status: "running",
       source: "opencode::ai-studio-proxy/gemini-4-neon",
     },
   );
@@ -285,7 +287,7 @@ test("mergeAgentRoute falls back cleanly when useAgent returns null or missing f
       { provider: "opencode", model: null, source: null },
       { provider: "opencode", model: "ai-studio-proxy/gemini-4-neon", routedFrom: null },
     ),
-    { provider: "opencode", model: "ai-studio-proxy/gemini-4-neon", source: null },
+    { provider: "opencode", model: "ai-studio-proxy/gemini-4-neon", source: null, status: null },
   );
 
   // Live reactive values win over stale fallback and never mix models across providers.
@@ -294,13 +296,39 @@ test("mergeAgentRoute falls back cleanly when useAgent returns null or missing f
       { provider: "codex", model: null, source: null },
       { provider: "antigravity", model: "gemini-4-neon", routedFrom: null },
     ),
-    { provider: "codex", model: null, source: null },
+    { provider: "codex", model: null, source: null, status: null },
   );
 
   // Still works when fallback RPC is loading or failed.
   assert.deepEqual(
     mergeAgentRoute({ provider: "ag", model: "neon", source: null }, undefined),
-    { provider: "ag", model: "neon", source: null },
+    { provider: "ag", model: "neon", source: null, status: null },
   );
   assert.equal(activeModelDisplay({ providers: catalog, provider: "ag", model: null }).label, "Antigravity");
+});
+
+test("running overrides idle icons and preserves route state and full identity in the tooltip", () => {
+  for (const [source, isCurrentModelCooling, idleIcon, prefix] of [
+    [null, false, "default", "Running"],
+    [null, true, "cooling", "Running · Paused"],
+    ["other::old", false, "routed", "Running · Switched"],
+    ["other::old", true, "routed", "Running · Switched"],
+  ] as const) {
+    const input = { ...base, source, isCurrentModelCooling, alwaysShow: false };
+    assert.equal(resolvePillPresentation(input).iconKind, idleIcon);
+    assert.deepEqual(resolvePillPresentation({ ...input, isRunning: true }), {
+      visible: true, iconKind: "running", label: "AG · G4 Neon",
+      title: prefix + " · Antigravity · Gemini 4 Neon",
+    });
+  }
+  const unknown = { ...base, provider: null, model: null, isRunning: true, runningLabel: "실행 중" };
+  assert.equal(resolvePillPresentation(unknown).label, "실행 중");
+  assert.equal(resolvePillPresentation(unknown).title, "실행 중");
+});
+
+test("live status wins over stale daemon status and missing status falls back", () => {
+  const fallback = { provider: null, model: null, routedFrom: null, status: "initializing" };
+  assert.equal(mergeAgentRoute({ ...base, status: "idle" }, fallback).status, "idle");
+  assert.equal(mergeAgentRoute({ ...base, status: null }, fallback).status, "initializing");
+  assert.equal(mergeAgentRoute({ ...base, status: "" }, fallback).status, "initializing");
 });

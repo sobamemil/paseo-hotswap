@@ -147,6 +147,40 @@ test("RouterPill uses the brand mark, status icons and resilient agent route fal
   assert.ok(router);
   const body = router.getText(ast);
   assert.doesNotMatch(body, /\bProviderIcon\b/);
-  assert.match(body, /const icon = pill\.iconKind === "routed"\s*\? "Shuffle"\s*: pill\.iconKind === "cooling"\s*\? "Clock"\s*: HOTSWAP_ICON/);
+  assert.match(body, /const icon = pill\.iconKind === "running"\s*\? RunningPillIcon\s*: pill\.iconKind === "routed"\s*\? "Shuffle"\s*: pill\.iconKind === "cooling"\s*\? "Clock"\s*: HOTSWAP_ICON/);
   assert.match(body, /<ComposerPill\s+icon=\{icon\}/);
+});
+
+test("running indicator uses a stable native component and live status on both surfaces", async () => {
+  const ast = await screen("RouterPill");
+  const functions = ast.statements.filter(ts.isFunctionDeclaration);
+  const icon = functions.find(fn => fn.name?.text === "RunningPillIcon");
+  const router = functions.find(fn => fn.name?.text === "RouterPill");
+  const popover = functions.find(fn => fn.name?.text === "RouterPopover");
+  assert.ok(icon && router?.body && popover);
+  const drawing = icon.getText(ast);
+  assert.doesNotMatch(drawing, /\bProviderIcon\b/);
+  assert.match(drawing, /Animated\.loop\(Animated\.timing/);
+  assert.match(drawing, /useNativeDriver: false/);
+  assert.match(drawing, /return \(\) => animation\.stop\(\)/);
+  assert.match(drawing, /useContext\(PillAccentContext\)/);
+  assert.match(router.getText(ast), /PillAccentContext\.Provider value=\{theme\.colors\.accent\}/);
+  function checkStatic(node: ts.Node) {
+    if (ts.isFunctionLike(node)) {
+      assert.doesNotMatch(node.getText(ast), /<[A-Z]|createElement\(/, "define icon components at module scope");
+    }
+    ts.forEachChild(node, checkStatic);
+  }
+  checkStatic(router.body);
+  assert.match(ast.getText(), /agent\?\.status \?\? null/);
+  assert.match(ast.getText(), /liveStatus === null \? 5_000 : dashboard \? 10_000 : 30_000/);
+  assert.match(ast.getText(), /status === "running" \|\| status === "initializing"/);
+  assert.match(popover.getText(ast), /isRunning && t\("pill\.running"\)/);
+  assert.match(popover.getText(ast), /isRunning \? colors\.accent/);
+});
+
+test("running labels match the English and Korean UI", async () => {
+  const { messages } = await import("../client/i18n.js");
+  assert.equal(messages.resources.en.pill.running, "Running");
+  assert.equal((messages.resources.ko as typeof messages.resources.en).pill.running, "실행 중");
 });
