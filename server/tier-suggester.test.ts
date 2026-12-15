@@ -56,12 +56,12 @@ test("caps candidates but counts every distinct provider and model pair", () => 
   assert.equal(new Set(tiers[0].candidates.map(c => c.id)).size, 6);
 });
 
-test("generic local engines and custom or opencode open-weight families stay local", () => {
+test("generic local engines and custom open-weight families stay local", () => {
   for (const engine of ["ollama", "lmstudio", "lm-studio", "llamacpp", "llama.cpp", "vllm", "mlx",
     "local", "koboldcpp", "tabbyapi", "jan", "sglang", "localai"]) {
     assert.equal(suggestStarterTiers([provider(engine, "model")]).tiers[0].localOnly, true, engine);
   }
-  for (const engine of ["opencode", "custom"]) {
+  for (const engine of ["custom"]) {
     const local = suggestStarterTiers([provider(engine, "vendor/qwen-3", "llama-4")]).tiers[0];
     assert(local.localOnly);
     assert.equal(local.candidates.length, 2);
@@ -126,7 +126,7 @@ test("OpenCode cloud routes override open-weight family guesses in both presets"
       const result = suggestStarterTiers([provider("opencode", route)], preset);
       assert.equal(result.tiers[0].id, preset === "tier" ? "tier-flagship" : "tier-reviewer", route);
     }
-    for (const route of ["jan/gpt-4o", "sglang/model", "localai/model", "custom-engine/qwen3", "ollama/mistral"]) {
+    for (const route of ["jan/gpt-4o", "sglang/model", "localai/model", "local/qwen3", "ollama/mistral"]) {
       assert.equal(suggestStarterTiers([provider("opencode", route)], preset).tiers[0].localOnly, true, route);
     }
   }
@@ -146,6 +146,45 @@ test("cloud model families and fast variants are grouped independently of catalo
     const preset = group === "flagship" || group === "fast" ? "tier" : "role";
     for (const model of models) {
       assert.equal(suggestStarterTiers([provider("cloud", model)], preset).tiers[0].id, "tier-" + group, model);
+    }
+  }
+});
+
+test("OpenCode requires local execution evidence in both presets", () => {
+  for (const preset of ["tier", "role"] as const) {
+    for (const id of ["opencode-go/deepseek-v4.1-flash", "opencode-zen/qwen", "opencode-cloud/llama",
+      "custom-engine/qwen3", "deepseek-r1"]) {
+      assert.equal(suggestStarterTiers([provider("opencode", id)], preset).tiers[0].localOnly, false, id);
+    }
+    for (const cloud of ["opencode-go", "opencode-zen", "opencode-cloud"]) {
+      const direct = provider(cloud, "ollama/qwen");
+      direct.models[0].tags = ["local"];
+      assert.equal(suggestStarterTiers([direct], preset).tiers[0].localOnly, false, cloud);
+    }
+    const tagged = provider("opencode", "engine/qwen");
+    tagged.models[0].tags = ["local"];
+    assert.equal(suggestStarterTiers([tagged], preset).tiers[0].localOnly, true);
+    tagged.models[0].id = "opencode-go/deepseek-v4.1-flash";
+    assert.equal(suggestStarterTiers([tagged], preset).tiers[0].localOnly, false);
+  }
+});
+
+test("known cloud providers never enter localOnly even when model IDs start with local-looking words", () => {
+  const knownCloud = [
+    "openai", "anthropic", "claude-code", "codex", "google", "gemini", "gemini-cli",
+    "google-ai", "google-ai-studio", "aistudio", "vertex", "google-vertex",
+    "bedrock", "aws-bedrock", "azure", "azure-openai",
+    "copilot", "github-copilot", "cursor", "antigravity", "better-paseo-antigravity",
+    "deepseek", "mistral", "openrouter", "groq", "together", "fireworks", "cerebras",
+    "xai", "moonshot", "zhipu", "minimax", "dashscope", "alibaba", "perplexity", "cohere",
+    "OpenAI", "OpenRouter", "openai:work",
+  ];
+  const misleadingModels = ["local-preview", "jan-v1", "mlx-community/qwen-3", "ollama-bridge", "vllm-pro"];
+  for (const preset of ["tier", "role"] as const) {
+    for (const cloud of knownCloud) {
+      const result = suggestStarterTiers([provider(cloud, ...misleadingModels)], preset);
+      assert.ok(result.tiers.length > 0, `${preset}:${cloud}`);
+      assert.equal(result.tiers.some(tier => tier.localOnly || tier.id === "tier-local"), false, `${preset}:${cloud}`);
     }
   }
 });

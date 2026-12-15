@@ -50,7 +50,8 @@ paseo plugin add git:sobamemil/paseo-hotswap
 - **Subagents and background agents**. Pre-flight switching runs automatically for all agents, while mid-turn handoff for subagents and background agents stays off by default (you can enable either in **Settings → HotSwap**).
 - **Local-only group boundary**. Turning on **Local only** blocks fallback to other groups. HotSwap does not check where each model runs, so put only local models in a **Local only** group.
 - **Loopback-only local health checks**. Optional health check URLs only allow loopback HTTP addresses (`http://127.0.0.1`, `http://localhost`, `http://[::1]`), such as `http://127.0.0.1:11434/api/tags` for Ollama or `http://127.0.0.1:8080/v1/models` for llama.cpp.
-- **Privacy and billing**. Mid-turn handoff sends redacted recent context and the original system prompt to the replacement provider under normal provider billing. Common keys, tokens, and URIs are masked, though redaction cannot guarantee removing every secret, so turn off mid-turn handoff if context must stay on one provider.
+- **Privacy and billing**. Mid-turn handoff sends redacted recent context and the original system prompt to the replacement provider under normal provider billing. Common keys, tokens, and URIs are masked, but redaction cannot guarantee removing every secret.
+- **Automatic return**. Enabled by default, `autoFailbackEnabled` can also write `0600` context files under `$PASEO_HOME/plugin-data/hotswap/handoffs` and send redacted recent context and the original system prompt to the recovered higher-priority provider. Files are pruned after 48 hours. To keep context on the original provider, disable both mid-turn handoff and automatic return in **Settings → HotSwap**.
 
 ## More documentation
 

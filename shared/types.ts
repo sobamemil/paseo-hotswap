@@ -64,15 +64,20 @@ export const CooldownEntrySchema = z.object({
 
 export type CooldownEntry = z.infer<typeof CooldownEntrySchema>;
 
-export const RoutingEventKindSchema = z.enum([
+// Keep the on-disk history readable by v0.2.3. New event kinds use a separate array.
+export const LegacyRoutingEventKindSchema = z.enum([
   "preflight_reroute",
   "preflight_exhausted",
   "cooldown_recorded",
   "midflight_handoff",
   "midflight_skipped",
-  "midflight_exhausted",
   "handoff_relayed",
   "cooldown_cleared",
+]);
+
+export const RoutingEventKindSchema = z.enum([
+  ...LegacyRoutingEventKindSchema.options,
+  "midflight_exhausted",
   "quota_recovered",
   "priority_failback",
 ]);
@@ -140,6 +145,7 @@ export const CatalogThinkingOptionSchema = z.object({
 export const CatalogModelSchema = z.object({
   id: z.string(),
   label: z.string(),
+  tags: z.array(z.string()).optional(),
   aliases: z.array(z.string()).default([]),
   thinkingOptions: z.array(CatalogThinkingOptionSchema).default([]),
 });

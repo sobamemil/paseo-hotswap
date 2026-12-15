@@ -51,59 +51,23 @@ export function findTierForRequest(
   return tiers.find(tier => tier.candidates.some(c => keyFor(catalog, c.provider, c.model) === key)) ?? null;
 }
 
-const safeId = /^(plan|reviewer|safe|planning|read[-_ ]?only|review)$/i;
-const unattendedId = /^(full-access|worker|allowall)$/i;
-const interactiveId = /^(build|accept-edits|default|code)$/i;
-const safeTier = /^(safe|planning|read[-_ ]?only)$/i;
+const planningId = /^(plan|reviewer|planning|read[-_ ]?only|review)$/i;
+const planningTier = /^(planning|read[-_ ]?only)$/i;
 
 export function isReadOnlyMode(id: string | undefined, provider?: CatalogProvider): boolean {
   const source = provider?.modes.find(mode => mode.id === id);
-  return safeId.test(id ?? "") || safeTier.test(source?.permissionTier ?? "");
+  return planningId.test(id ?? "") || planningTier.test(source?.permissionTier ?? "");
 }
 
-// Evaluate explicit catalog metadata before falling back to ID regex heuristics,
-// while never escalating a read-only source above rank 0.
 function modeRank(id: string, mode?: CatalogMode): number | undefined {
-  if (mode?.isUnattended) {
-    return 3;
-  }
-  if (mode?.permissionTier === "dangerous") {
-    return 2;
-  }
-  if (mode?.permissionTier === "moderate") {
-    return 1;
-  }
-  if (mode?.permissionTier && safeTier.test(mode.permissionTier)) {
-    return 0;
-  }
-  if (mode?.permissionTier !== undefined) {
-    return undefined;
-  }
-  if (unattendedId.test(id)) {
-    return 3;
-  }
-  if (interactiveId.test(id)) {
-    return 1;
-  }
-  if (safeId.test(id)) {
-    return 0;
-  }
-  if (id.toLowerCase() === "auto") {
-    return 2;
-  }
+  const tier = mode?.permissionTier;
+  // Conflicting writable metadata disqualifies a target even if its name suggests planning.
+  if (mode?.isUnattended || /^(full-access|worker|allowall)$/i.test(id)) return 4;
+  if (tier === "dangerous" || /^auto$/i.test(id)) return 3;
+  if (tier === "moderate" || /^(build|accept-edits|code)$/i.test(id)) return 2;
+  if (planningTier.test(tier ?? "") || planningId.test(id)) return 0;
+  if (tier === "safe" || /^(default|safe)$/i.test(id)) return 1;
   return undefined;
-}
-
-function resolveModeLimit(from: string, readOnly: boolean, source?: CatalogMode): number {
-  if (readOnly) {
-    return 0;
-  }
-  const interactive = from.toLowerCase() === "build" ||
-    (source?.permissionTier === "moderate" && !source.isUnattended);
-  if (interactive) {
-    return 1;
-  }
-  return modeRank(from, source) ?? 1;
 }
 
 export function resolveTargetMode(
@@ -114,7 +78,8 @@ export function resolveTargetMode(
   const source = origin?.modes.find(mode => mode.id === from);
   const modes = providerInfo(catalog, candidate.provider)?.modes ?? [];
   const readOnly = isReadOnlyMode(from, origin);
-  if (!readOnly && candidate.modeId) {
+  const limit = readOnly ? 0 : modeRank(from, source) ?? 1;
+  if (limit > 1 && candidate.modeId) {
     if (!modes.length || modes.some(mode => mode.id === candidate.modeId)) {
       return candidate.modeId;
     }
@@ -122,12 +87,12 @@ export function resolveTargetMode(
   if (!modes.length) {
     return undefined;
   }
-  const limit = resolveModeLimit(from, readOnly, source);
+
   const compatible = modes.filter(mode => {
     const rank = modeRank(mode.id, mode);
-    return rank !== undefined && rank <= limit && !(rank === 3 && source?.isUnattended === false);
+    return rank !== undefined && rank <= limit && !(rank === 4 && source?.isUnattended === false);
   });
-  if (readOnly && candidate.modeId) {
+  if (candidate.modeId) {
     const configured = compatible.find(mode => mode.id === candidate.modeId);
     if (configured) {
       return configured.id;
@@ -156,11 +121,11 @@ export function resolveTargetThinking(
   return has("high") ? "high" : options.find(option => option.isDefault)?.id;
 }
 
-export async function assessCandidateHealth(ctx: RouteContext, candidate: RouteCandidate): Promise<CandidateHealth> {
+export async function assessCandidateHealth(ctx: RouteContext, candidate: RouteCandidate): Promise<CandidateHealth & { unverified?: boolean }> {
   return assess(ctx, candidate, true);
 }
 
-async function assess(ctx: RouteContext, candidate: RouteCandidate, requireHealthy = false): Promise<CandidateHealth> {
+async function assess(ctx: RouteContext, candidate: RouteCandidate, requireHealthy = false): Promise<CandidateHealth & { unverified?: boolean }> {
   const { provider, model } = candidate;
   const { settings, catalog, store, paseo, usageReader, healthProber, cwd, forceRefresh } = ctx;
   const base = { key: candidateKey(provider, model), provider, model, cooldownExpiresAt: null, remainingPct: null };
@@ -189,7 +154,7 @@ async function assess(ctx: RouteContext, candidate: RouteCandidate, requireHealt
   // A passive preflight may fail open. Automatic recovery needs a positive health signal.
   if (requireHealthy && (!probe?.healthy || probe.detail === "Availability unknown" ||
     (settings.usePaseoUsageApi && (!usage || usage.unverified)))) {
-    return { ...base, status: "provider_unavailable", detail: "Health unknown", remainingPct };
+    return { ...base, status: "provider_unavailable", detail: "Health unknown", unverified: true, remainingPct };
   }
   return { ...base, status: probe?.status ?? "healthy", detail: probe?.detail ?? "Health unknown", remainingPct,
     ...(usageWindows ? { usageWindows } : {}) };

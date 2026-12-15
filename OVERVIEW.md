@@ -35,4 +35,6 @@ HotSwap reads the Paseo model and mode catalog, Paseo usage data, and recent tim
 
 Cooldowns, recent routing history, and optional handoff overflow files are stored locally under `$PASEO_HOME/plugin-data/hotswap` with `0700` directory permissions and `0600` file permissions. Redaction masks common API keys, tokens, and URIs, though it cannot guarantee removing every secret.
 
-During a mid-turn handoff, the replacement provider receives the redacted recent context and the original system prompt, and normal provider charges apply. Turn off mid-turn handoff in **Settings → HotSwap** if context must stay on the original provider.
+During a mid-turn handoff, the replacement provider receives the redacted recent context and the original system prompt, and normal provider charges apply. Automatic return (autoFailbackEnabled) is on by default. It can also write context files with `0600` permissions under `$PASEO_HOME/plugin-data/hotswap/handoffs` and send redacted recent context and the original system prompt to the recovered higher-priority provider. Context files are pruned after 48 hours.
+
+To keep context on the original provider, disable both mid-turn handoff and automatic return in **Settings → HotSwap**.

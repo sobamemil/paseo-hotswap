@@ -3,6 +3,8 @@ import { chmod, mkdir, mkdtemp, readFile, readdir, rm, stat, symlink, writeFile 
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { type TestContext } from "node:test";
+import { z } from "zod";
+import { CooldownEntrySchema, RoutingEventSchema } from "../shared/types";
 import { createCooldownStore } from "./cooldown-store";
 
 const now = new Date("2026-01-01T00:00:00Z");
@@ -203,4 +205,40 @@ test("handoff identity is a defensive snapshot of the route and user turn", asyn
   assert.deepEqual(store.getHandoffRecord("source"), { ...context, replacementAgentId: "next" });
   store.recordHandoffTarget("source", "newer");
   assert.equal(store.getHandoffTarget("source"), "newer");
+});
+
+test("v0.2.3 can read cooldowns after recovery events and future kinds are skipped individually", async t => {
+  const { store, file, stateDir } = await fixture(t);
+  const { resetKnown: _resetKnown, ...active } = await store.setCooldown(cooldown("model"));
+  const common = { tierId: "main", fromKey: null, toKey: null, agentId: null, replacementAgentId: null, reason: "" };
+  await store.recordEvent({ ...common, kind: "quota_recovered", at: "2026-01-01T00:00:01Z" });
+  await store.recordEvent({ ...common, kind: "priority_failback", at: "2026-01-01T00:00:03Z" });
+  await store.recordEvent({ ...common, kind: "cooldown_cleared", at: "2026-01-01T00:00:02Z" });
+  await store.recordEvent({ ...common, kind: "midflight_exhausted", at: "2026-01-01T00:00:00Z" });
+  const raw = JSON.parse(await readFile(file, "utf8"));
+  const legacy = z.object({
+    revision: z.number().int().nonnegative(),
+    cooldowns: z.array(CooldownEntrySchema.omit({ resetKnown: true })),
+    history: z.array(RoutingEventSchema.extend({ kind: z.enum([
+      "preflight_reroute", "preflight_exhausted", "cooldown_recorded", "midflight_handoff",
+      "midflight_skipped", "handoff_relayed", "cooldown_cleared",
+    ]) })),
+    handledTurnIds: z.array(z.string()), relayedOriginIds: z.array(z.string()),
+  });
+  const oldState = legacy.parse(raw);
+  assert.deepEqual(oldState.cooldowns, [active]);
+  assert.equal("recoveryHistory" in oldState, false);
+  assert.deepEqual(oldState.history.map(item => item.kind), ["cooldown_cleared"]);
+  assert.deepEqual(raw.recoveryHistory.map((event: { kind: string }) => event.kind),
+    ["priority_failback", "quota_recovered", "midflight_exhausted"]);
+  raw.history.push({ ...raw.history[0], kind: "unknown_future_kind" }, raw.recoveryHistory.pop());
+  raw.recoveryHistory.push({ kind: "unknown_future_recovery" });
+  await writeFile(file, JSON.stringify(raw));
+  const next = createCooldownStore({ stateDir });
+  await next.load();
+  assert.deepEqual(next.listActive(now), [{ ...active, resetKnown: false }]);
+  assert.deepEqual(next.listHistory().map(item => item.kind),
+    ["priority_failback", "cooldown_cleared", "quota_recovered", "midflight_exhausted"]);
+  await next.markTurnHandled("updated");
+  assert.deepEqual(legacy.parse(JSON.parse(await readFile(file, "utf8"))).cooldowns, [active]);
 });

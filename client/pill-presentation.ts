@@ -223,6 +223,22 @@ function joinIdentity(providerName: string, modelName: string): string {
   return modelName || providerName;
 }
 
+const lastRevisions = new WeakMap<object, Map<string, number>>();
+
+// Query clients have independent caches. A daemon restart can reset revisions to a smaller value.
+export function shouldInvalidateRevision(
+  client: object, hostId: string, revision: number, cachedRevision?: number,
+): boolean {
+  let byHost = lastRevisions.get(client);
+  if (!byHost) {
+    byHost = new Map();
+    lastRevisions.set(client, byHost);
+  }
+  if (byHost.get(hostId) === revision) return false;
+  byHost.set(hostId, revision);
+  return cachedRevision !== revision;
+}
+
 /** Merge live reactive agent store fields with the authoritative server RPC fallback. */
 export function mergeAgentRoute(live: LiveAgentRoute, fallback?: FallbackAgentRoute | null) {
   const liveProvider = live.provider?.trim() || null;
@@ -232,7 +248,8 @@ export function mergeAgentRoute(live: LiveAgentRoute, fallback?: FallbackAgentRo
   const provider = liveProvider || fallbackProvider;
   const liveModel = live.model?.trim() || null;
   const fallbackModel = sameProvider ? (fallback?.model?.trim() || null) : null;
-  const model = liveModel || fallbackModel;
+  const prefixed = liveModel && fallbackModel && liveModel.toLowerCase().endsWith("/" + fallbackModel.toLowerCase());
+  const model = prefixed ? liveModel : fallbackModel || liveModel;
   const liveSource = typeof live.source === "string" && live.source.trim() ? live.source.trim() : null;
   const fallbackSource = typeof fallback?.routedFrom === "string" && fallback.routedFrom.trim()
     ? fallback.routedFrom.trim()
@@ -330,6 +347,10 @@ export function compactPillLabel(providerLabel: string, modelLabel: string): str
     || (provider === "Google" && /^Gemini\b/i.test(model))
     || (provider === "Mistral" && /^(?:Codestral|Devstral|Magistral)\b/i.test(model));
   if (nativeFamily && fits(model)) return model;
+  if (nativeFamily && /^Claude\s/i.test(model)) {
+    const compact = fitPillText(model, PILL_LIMIT);
+    if (/\s\d+(?:\.\d+)*$/.test(compact)) return compact;
+  }
   if (provider === "Codex") model = model.replace(/\s+Codex\b/i, "");
   model = model
     .replace(/^Claude\s+/i, "")

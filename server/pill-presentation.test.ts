@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { activeModelDisplay, compactPillLabel, mergeAgentRoute, resolvePillPresentation } from "../client/pill-presentation";
+import { activeModelDisplay, compactPillLabel, mergeAgentRoute, resolvePillPresentation, shouldInvalidateRevision } from "../client/pill-presentation";
 import { CatalogProviderSchema } from "../shared/types";
 
 const uuid = "f44d238e-b5e1-49d1-ab0a-b4c38d369c54";
@@ -331,4 +331,32 @@ test("live status wins over stale daemon status and missing status falls back", 
   assert.equal(mergeAgentRoute({ ...base, status: "idle" }, fallback).status, "idle");
   assert.equal(mergeAgentRoute({ ...base, status: null }, fallback).status, "initializing");
   assert.equal(mergeAgentRoute({ ...base, status: "" }, fallback).status, "initializing");
+});
+
+test("revision invalidation is shared per host and query client and honors resets", () => {
+  const client = {};
+  assert.equal(shouldInvalidateRevision(client, "one", 7, 6), true);
+  assert.equal(shouldInvalidateRevision(client, "one", 7, 6), false);
+  assert.equal(shouldInvalidateRevision(client, "two", 7, 6), true);
+  assert.equal(shouldInvalidateRevision({}, "one", 7, 6), true);
+  assert.equal(shouldInvalidateRevision(client, "one", 0, 7), true);
+  assert.equal(shouldInvalidateRevision(client, "one", 0, 7), false);
+  assert.equal(shouldInvalidateRevision(client, "one", 1, 1), false);
+  assert.equal(shouldInvalidateRevision(client, "one", 1, 0), false);
+  assert.equal(shouldInvalidateRevision(client, "one", 7, 1), true);
+});
+
+test("daemon model wins conflicts except for the matching sub-provider prefix", () => {
+  const live = { provider: "OpenCode", model: "engine/old", source: null };
+  const runtime = { provider: "opencode", model: "new", routedFrom: null };
+  assert.equal(mergeAgentRoute(live, runtime).model, "new");
+  assert.equal(mergeAgentRoute({ ...live, model: "engine/NEW" }, runtime).model, "engine/NEW");
+  assert.equal(mergeAgentRoute({ ...live, model: "engine/not-new" }, runtime).model, "new");
+  assert.equal(mergeAgentRoute(live, { ...runtime, provider: "other" }).model, "engine/old");
+});
+
+test("native Claude labels keep their name and complete version when space permits", () => {
+  assert.equal(compactPillLabel("Claude Code", "Claude Sonnet 4.5 Thinking"), "Claude Sonnet 4.5");
+  assert.equal(compactPillLabel("Anthropic", "Claude Opus 4.6 Thinking"), "Claude Opus 4.6");
+  assert.equal(compactPillLabel("Claude", "Claude Sonnet 4.12 Thinking"), "Sonnet 4.12");
 });

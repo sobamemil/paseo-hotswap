@@ -7,7 +7,8 @@ import {
 } from "../shared/types";
 import { buildCatalog } from "./catalog";
 import {
-  appendNotice, hasLiveReplacement, NS, safeMetadata, writeFailbackContextFile, type RoutingServices,
+  appendNotice, hasLiveReplacement, NS, readValidatedFailbackContext, safeMetadata, writeFailbackContextFile,
+  type RoutingServices,
 } from "./handoff";
 import {
   assessCandidateHealth, isReadOnlyMode, resolveTargetMode, resolveTargetThinking,
@@ -17,12 +18,18 @@ import type { UsageResetObservation } from "./usage-reader";
 const DEFAULT_RESET_BUFFER_MILLISECONDS = 5_000;
 const DEFAULT_MAX_TIMER_CHUNK_MILLISECONDS = 24 * 60 * 60 * 1_000;
 const SYSTEM_PROMPT_CACHE_LIMIT = 200;
+const MAX_AGENT_PAGES = 25;
+const RETRY_DELAYS = [15_000, 30_000, 60_000] as const;
 
 interface TrackedReset {
   key: string;
   provider: string;
   model: string;
   resetAtMilliseconds: number;
+  retryAt?: number;
+  retries?: number;
+  processing?: boolean;
+  recoveryRecorded?: boolean;
   source: "cooldown" | "usage";
 }
 
@@ -151,6 +158,21 @@ function isModelInFallbackChain(
   return false;
 }
 
+async function listRecoveryAgents(paseo: PaseoApi, includeBackground: boolean): Promise<PaseoAgent[]> {
+  const agents = new Map<string, PaseoAgent>();
+  const seen = new Set<string>();
+  let cursor: string | undefined;
+  for (let count = 0; count < MAX_AGENT_PAGES; count++) {
+    const page = await paseo.agents.list({ includeBackground, page: { limit: 200, cursor } });
+    for (const { agent } of page.entries) agents.set(agent.id, agent);
+    const next = page.pageInfo?.nextCursor;
+    if (!next || seen.has(next)) break;
+    seen.add(next);
+    cursor = next;
+  }
+  return [...agents.values()];
+}
+
 export function createRecoveryScheduler(options: RecoverySchedulerOptions): RecoveryScheduler {
   const {
     store,
@@ -168,6 +190,8 @@ export function createRecoveryScheduler(options: RecoverySchedulerOptions): Reco
   const trackedResets = new Map<string, TrackedReset>();
   const pendingFailbacks = new Map<string, PendingFailbackEntry>();
   const inFlightFailbacks = new Set<string>();
+  const keyClearGenerations = new Map<string, number>();
+  let clearAllGeneration = 0;
   const runtime: SchedulerRuntimeState = {
     paseo: null,
     disposed: false,
@@ -176,6 +200,10 @@ export function createRecoveryScheduler(options: RecoverySchedulerOptions): Reco
     scheduledDueMilliseconds: null,
     queue: Promise.resolve(),
   };
+
+  function isActiveResetEntry(entry: TrackedReset): boolean {
+    return trackedResets.get(entry.key) === entry;
+  }
 
   function clearScheduledTimer(): void {
     if (runtime.timer !== null) {
@@ -195,10 +223,15 @@ export function createRecoveryScheduler(options: RecoverySchedulerOptions): Reco
     return next;
   }
 
+  function dueTime(entry: TrackedReset): number {
+    return entry.retryAt ?? entry.resetAtMilliseconds + bufferMilliseconds;
+  }
+
   function earliestDueMilliseconds(): number | null {
     let earliest: number | null = null;
     for (const tracked of trackedResets.values()) {
-      const dueAt = tracked.resetAtMilliseconds + bufferMilliseconds;
+      if (tracked.processing) continue;
+      const dueAt = dueTime(tracked);
       if (earliest === null || dueAt < earliest) {
         earliest = dueAt;
       }
@@ -256,6 +289,7 @@ export function createRecoveryScheduler(options: RecoverySchedulerOptions): Reco
       }
       const key = "cooldown:" + normalizeCandidateKey(entry.key);
       activeKnownKeys.add(key);
+      if (trackedResets.get(key)?.resetAtMilliseconds === resetAtMilliseconds) continue;
       trackedResets.set(key, {
         key,
         provider: entry.provider,
@@ -302,6 +336,7 @@ export function createRecoveryScheduler(options: RecoverySchedulerOptions): Reco
 
   function clearReset(key: string): void {
     const normalized = normalizeCandidateKey(key);
+    keyClearGenerations.set(normalized, (keyClearGenerations.get(normalized) ?? 0) + 1);
     trackedResets.delete("cooldown:" + normalized);
     trackedResets.delete("usage:" + normalized);
     for (const [agentId, pending] of pendingFailbacks) {
@@ -311,6 +346,7 @@ export function createRecoveryScheduler(options: RecoverySchedulerOptions): Reco
   }
 
   function clearAllResets(): void {
+    clearAllGeneration++;
     trackedResets.clear();
     pendingFailbacks.clear();
     clearScheduledTimer();
@@ -415,8 +451,9 @@ export function createRecoveryScheduler(options: RecoverySchedulerOptions): Reco
     tier: ModelTier,
     agentId: string,
     resetKey: string,
+    isStillValid?: () => boolean,
   ): Promise<boolean> {
-    if (runtime.disposed || inFlightFailbacks.has(agentId)) {
+    if (runtime.disposed || inFlightFailbacks.has(agentId) || (isStillValid && !isStillValid())) {
       return false;
     }
     inFlightFailbacks.add(agentId);
@@ -427,6 +464,9 @@ export function createRecoveryScheduler(options: RecoverySchedulerOptions): Reco
       if (!snapshot || snapshot.archivedAt || snapshot.internal || snapshot.status === "closed") {
         return false;
       }
+      if (isStillValid && !isStillValid()) {
+        return false;
+      }
       if (Boolean(snapshot.background) && !settings.failoverBackgroundAgents) {
         return false;
       }
@@ -435,6 +475,9 @@ export function createRecoveryScheduler(options: RecoverySchedulerOptions): Reco
         return false;
       }
       if (await isSupersededByActiveAgent(paseo, snapshot)) {
+        return false;
+      }
+      if (isStillValid && !isStillValid()) {
         return false;
       }
       if (isAgentBusy(snapshot)) {
@@ -484,7 +527,11 @@ export function createRecoveryScheduler(options: RecoverySchedulerOptions): Reco
         return false;
       }
       const timelineItems = timelinePage.entries.map(entry => entry.item);
-      const written = await writeFailbackContextFile(agentId, timelineItems, handoffsDir);
+      const priorSource = nonemptyString(snapshot.metadata?.[NS + "failbackFrom"]);
+      const inherited = priorSource
+        ? await readValidatedFailbackContext(snapshot.metadata?.[NS + "failbackContextPath"], handoffsDir, priorSource)
+        : null;
+      const written = await writeFailbackContextFile(agentId, timelineItems, handoffsDir, inherited);
       unclaimedPaths.push(written.contextPath);
       if (written.overflowPath) {
         unclaimedPaths.push(written.overflowPath);
@@ -495,6 +542,9 @@ export function createRecoveryScheduler(options: RecoverySchedulerOptions): Reco
         resolveAgentModel(latest, catalog) !== currentModel || latest.workspaceId !== snapshot.workspaceId ||
         latest.cwd !== snapshot.cwd || latest.background !== snapshot.background ||
         extractParentAgentId(latest) !== parentAgentId) {
+        return false;
+      }
+      if (isStillValid && !isStillValid()) {
         return false;
       }
       if (isAgentBusy(latest) || latest.lastUserMessageAt !== snapshot.lastUserMessageAt) {
@@ -539,7 +589,8 @@ export function createRecoveryScheduler(options: RecoverySchedulerOptions): Reco
         },
       };
       const freshSettings = await getSettings();
-      if (runtime.disposed || !freshSettings.enabled || !freshSettings.autoFailbackEnabled ||
+      if (runtime.disposed || (isStillValid && !isStillValid()) ||
+        !freshSettings.enabled || !freshSettings.autoFailbackEnabled ||
         (latest.background && !freshSettings.failoverBackgroundAgents) ||
         (parentAgentId && !freshSettings.failoverSubagents) ||
         JSON.stringify(freshSettings.tiers.find(item => item.id === tier.id)) !== JSON.stringify(tier) ||
@@ -615,31 +666,46 @@ export function createRecoveryScheduler(options: RecoverySchedulerOptions): Reco
     }
     const nowMilliseconds = currentNow();
     const dueEntries: TrackedReset[] = [];
-    for (const [key, entry] of trackedResets) {
-      if (entry.resetAtMilliseconds + bufferMilliseconds <= nowMilliseconds) {
+    for (const entry of trackedResets.values()) {
+      if (!entry.processing && dueTime(entry) <= nowMilliseconds) {
+        entry.processing = true;
         dueEntries.push(entry);
-        trackedResets.delete(key);
       }
     }
     if (dueEntries.length === 0) {
       scheduleNextTimer();
       return;
     }
+    const unverified = new Set<TrackedReset>();
+    const completedEntries = new Set<TrackedReset>();
+    let verifiedAndListed = false;
     try {
       await store.pruneExpired(new Date(nowMilliseconds));
       usageReader.invalidate();
       healthProber.invalidate();
       const settings = await getSettings();
-      if (runtime.disposed || !settings.enabled) return;
+      if (runtime.disposed || !settings.enabled) {
+        verifiedAndListed = true;
+        return;
+      }
       const catalog = await buildCatalog(paseo, healthProber, { forceRefresh: true });
 
-      const affectedTierMinIndex = new Map<string, number>();
-      const recordedRecoveries = new Set<string>();
+      interface RecoveryRecord {
+        tierId: string | null;
+        toKey: string;
+        entries: TrackedReset[];
+        tierIndices: Array<{ tierId: string; index: number }>;
+      }
+      const recoveries = new Map<string, RecoveryRecord>();
       for (const due of dueEntries) {
+        if (runtime.disposed || !isActiveResetEntry(due)) {
+          continue;
+        }
         const dueCanonical = canonicalModelKey(catalog, due.provider, due.model);
         let matchedAnyTier = false;
         let healthyCandidateKey: string | null = null;
         let firstHealthyTierId: string | null = null;
+        const tierIndices: Array<{ tierId: string; index: number }> = [];
 
         for (const tier of settings.tiers) {
           for (let index = 0; index < tier.candidates.length; index++) {
@@ -657,17 +723,16 @@ export function createRecoveryScheduler(options: RecoverySchedulerOptions): Reco
               paseo,
               forceRefresh: true,
             }, candidate);
-            if (health.status !== "healthy" || (due.source === "usage" && health.remainingPct === null)) {
+            if (health.unverified || (due.source === "usage" && health.status === "healthy" && health.remainingPct === null)) {
+              unverified.add(due);
               continue;
             }
+            if (health.status !== "healthy") continue;
             if (!healthyCandidateKey) {
               healthyCandidateKey = candidateKey(candidate.provider, candidate.model);
               firstHealthyTierId = tier.id;
             }
-            const priorMin = affectedTierMinIndex.get(tier.id);
-            if (priorMin === undefined || index < priorMin) {
-              affectedTierMinIndex.set(tier.id, index);
-            }
+            tierIndices.push({ tierId: tier.id, index });
           }
         }
 
@@ -687,39 +752,90 @@ export function createRecoveryScheduler(options: RecoverySchedulerOptions): Reco
             paseo,
             forceRefresh: true,
           }, fallbackProbe);
-          if (health.status === "healthy" && (due.source !== "usage" || health.remainingPct !== null)) {
+          if (health.unverified || (due.source === "usage" && health.status === "healthy" && health.remainingPct === null)) {
+            unverified.add(due);
+          } else if (health.status === "healthy") {
             healthyCandidateKey = candidateKey(due.provider, due.model);
           }
         }
 
-        if (healthyCandidateKey && !recordedRecoveries.has(dueCanonical)) {
-          recordedRecoveries.add(dueCanonical);
-          await store.recordEvent({
-            kind: "quota_recovered",
-            tierId: firstHealthyTierId,
-            fromKey: null,
-            toKey: healthyCandidateKey,
-            agentId: null,
-            replacementAgentId: null,
-            reason: "Quota reset confirmed",
-          });
+        if (healthyCandidateKey && isActiveResetEntry(due)) {
+          unverified.delete(due);
+          const existing = recoveries.get(dueCanonical);
+          if (existing) {
+            existing.entries.push(due);
+            existing.tierIndices.push(...tierIndices);
+          } else {
+            recoveries.set(dueCanonical, {
+              tierId: firstHealthyTierId,
+              toKey: healthyCandidateKey,
+              entries: [due],
+              tierIndices,
+            });
+          }
         }
       }
 
-      if (!settings.enabled || !settings.autoFailbackEnabled || affectedTierMinIndex.size === 0) {
-        return;
-      }
-      if (typeof paseo.agents?.list !== "function") {
-        return;
-      }
-      const listed = await paseo.agents.list({
-        includeBackground: settings.failoverBackgroundAgents,
-      });
-      for (const entry of listed.entries) {
-        if (runtime.disposed) {
-          break;
+      const activeTierMinRecoveries = () => {
+        const result = new Map<string, { index: number; entries: TrackedReset[] }>();
+        for (const recovery of recoveries.values()) {
+          const activeEntries = recovery.entries.filter(isActiveResetEntry);
+          if (activeEntries.length === 0) continue;
+          for (const { tierId, index } of recovery.tierIndices) {
+            const prior = result.get(tierId);
+            if (!prior || index < prior.index) {
+              result.set(tierId, { index, entries: [...activeEntries] });
+            } else if (index === prior.index) {
+              prior.entries.push(...activeEntries);
+            }
+          }
         }
-        const listedAgent = entry.agent;
+        return result;
+      };
+
+      // Read every page before emitting events so a retry cannot duplicate a partial scan.
+      let agents: PaseoAgent[] = [];
+      if (settings.autoFailbackEnabled && activeTierMinRecoveries().size > 0) {
+        try {
+          agents = await listRecoveryAgents(paseo, settings.failoverBackgroundAgents);
+        } catch {
+          return;
+        }
+      }
+      if (runtime.disposed) return;
+
+      for (const recovery of recoveries.values()) {
+        if (runtime.disposed) return;
+        const activeEntries = recovery.entries.filter(isActiveResetEntry);
+        if (activeEntries.length === 0) continue;
+        if (!recovery.entries.some(entry => entry.recoveryRecorded)) {
+          try {
+            await store.recordEvent({
+              kind: "quota_recovered",
+              tierId: recovery.tierId,
+              fromKey: null,
+              toKey: recovery.toKey,
+              agentId: null,
+              replacementAgentId: null,
+              reason: "Quota reset confirmed",
+            });
+          } catch {
+            return;
+          }
+        }
+        for (const entry of recovery.entries) {
+          entry.recoveryRecorded = true;
+          if (!settings.autoFailbackEnabled || recovery.tierIndices.length === 0) {
+            completedEntries.add(entry);
+          }
+        }
+      }
+      if (runtime.disposed) return;
+      verifiedAndListed = true;
+
+      for (const listedAgent of agents) {
+        if (runtime.disposed) break;
+        if (activeTierMinRecoveries().size === 0) break;
         if (listedAgent.archivedAt || listedAgent.internal || inFlightFailbacks.has(listedAgent.id)) {
           continue;
         }
@@ -748,10 +864,15 @@ export function createRecoveryScheduler(options: RecoverySchedulerOptions): Reco
         const currentCanonical = canonicalModelKey(catalog, currentProvider, currentModel);
         const metadata = snapshot.metadata ?? {};
         const explicitTierId = nonemptyString(metadata[NS + "tierId"]);
+        const currentTierRecoveries = activeTierMinRecoveries();
+        if (currentTierRecoveries.size === 0) {
+          break;
+        }
 
         let matchedTier: ModelTier | undefined;
         let resetKey: string | undefined;
-        for (const [tierId, recoveredIndex] of affectedTierMinIndex) {
+        let matchedEntries: TrackedReset[] | undefined;
+        for (const [tierId, { index: recoveredIndex, entries }] of currentTierRecoveries) {
           if (explicitTierId && explicitTierId !== tierId) {
             continue;
           }
@@ -778,10 +899,15 @@ export function createRecoveryScheduler(options: RecoverySchedulerOptions): Reco
           const recovered = tier.candidates[recoveredIndex];
           resetKey = normalizeCandidateKey(candidateKey(recovered.provider, recovered.model));
           matchedTier = tier;
+          matchedEntries = entries;
           break;
         }
 
-        if (!matchedTier || !resetKey) {
+        if (!matchedTier || !resetKey || !matchedEntries) {
+          continue;
+        }
+        const isStillValid = () => matchedEntries.some(isActiveResetEntry);
+        if (!isStillValid()) {
           continue;
         }
         if (isAgentBusy(snapshot)) {
@@ -789,9 +915,24 @@ export function createRecoveryScheduler(options: RecoverySchedulerOptions): Reco
           continue;
         }
         // An unavailable workspace must not prevent recovery for other chats.
-        await performAgentFailback(paseo, settings, catalog, matchedTier, snapshot.id, resetKey).catch(() => false);
+        await performAgentFailback(
+          paseo, settings, catalog, matchedTier, snapshot.id, resetKey, isStillValid,
+        ).catch(() => false);
       }
     } finally {
+      for (const entry of dueEntries) {
+        // An explicit clear or a newer observation takes priority over an in-flight retry.
+        if (trackedResets.get(entry.key) !== entry) continue;
+        const attempts = entry.retries ?? 0;
+        const delay = RETRY_DELAYS[attempts];
+        if (delay !== undefined && ((!verifiedAndListed && !completedEntries.has(entry)) || unverified.has(entry))) {
+          trackedResets.set(entry.key, {
+            ...entry, processing: false, retries: attempts + 1, retryAt: currentNow() + delay,
+          });
+        } else {
+          trackedResets.delete(entry.key);
+        }
+      }
       scheduleNextTimer();
     }
   }
@@ -806,8 +947,13 @@ export function createRecoveryScheduler(options: RecoverySchedulerOptions): Reco
       return false;
     }
     pendingFailbacks.delete(agentId);
+    const expectedAllGen = clearAllGeneration;
+    const expectedKeyGen = keyClearGenerations.get(pending.resetKey) ?? 0;
+    const isStillValid = () =>
+      clearAllGeneration === expectedAllGen &&
+      (keyClearGenerations.get(pending.resetKey) ?? 0) === expectedKeyGen;
     const settings = await getSettings().catch(() => null);
-    if (!settings || !settings.enabled || !settings.autoFailbackEnabled) {
+    if (!settings || !settings.enabled || !settings.autoFailbackEnabled || !isStillValid()) {
       return false;
     }
     const tier = settings.tiers.find(item => item.id === pending.tierId);
@@ -815,7 +961,7 @@ export function createRecoveryScheduler(options: RecoverySchedulerOptions): Reco
       return false;
     }
     const catalog = await buildCatalog(paseo, healthProber);
-    return performAgentFailback(paseo, settings, catalog, tier, agentId, pending.resetKey);
+    return performAgentFailback(paseo, settings, catalog, tier, agentId, pending.resetKey, isStillValid);
   }
 
   const unsubscribeStore = store.onChange(() => {

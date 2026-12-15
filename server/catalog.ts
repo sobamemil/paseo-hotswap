@@ -8,6 +8,7 @@ function configuredModel(value: unknown): CatalogModel | null {
   const parsed = CatalogModelSchema.safeParse({
     id: value.id,
     label: "label" in value ? value.label : value.id,
+    tags: "tags" in value && Array.isArray(value.tags) ? value.tags.filter(tag => tag === "local") : undefined,
     aliases: "aliases" in value ? value.aliases : undefined,
     thinkingOptions: "thinkingOptions" in value ? value.thinkingOptions : undefined,
   });
@@ -45,6 +46,7 @@ export async function buildCatalog(
       const prior = models.get(model.id);
       if (prior) {
         model.label = prior.label;
+        if (prior.tags?.includes("local")) model.tags = ["local"];
         model.aliases = [...new Set([...prior.aliases, ...model.aliases])];
         model.thinkingOptions = [...new Map([...model.thinkingOptions, ...prior.thinkingOptions].map(o => [o.id, o])).values()];
       }

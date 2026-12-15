@@ -22,10 +22,13 @@ const presetOrder: Record<SuggestionPreset, readonly Group[]> = {
 const localPrefix = /^(?:ollama|lm[ -]?studio|llama\.?cpp|vllm|mlx|local|koboldcpp|tabbyapi|jan|sglang|localai)(?:$|[/ :._-])/i;
 const localFamily = /(?:^|[/ .:_-])(?:qwen|llama|gemma|mistral|phi|deepseek)(?=$|[^a-z])/i;
 const cloudProviders = new Set([
-  "deepseek", "mistral", "openrouter", "groq", "together", "fireworks", "bedrock", "vertex",
-  "anthropic", "openai", "google", "xai", "moonshot", "zhipu", "minimax", "dashscope", "alibaba",
-  "perplexity", "cohere", "azure", "github-copilot", "amazon-bedrock", "aws-bedrock", "google-vertex",
-  "azure-openai", "cerebras", "opencode",
+  "openai", "anthropic", "claude-code", "codex", "google", "gemini", "gemini-cli",
+  "google-ai", "google-ai-studio", "aistudio", "vertex", "google-vertex",
+  "bedrock", "amazon-bedrock", "aws-bedrock", "azure", "azure-openai",
+  "copilot", "github-copilot", "cursor", "antigravity", "better-paseo-antigravity",
+  "deepseek", "mistral", "openrouter", "groq", "together", "fireworks", "cerebras",
+  "xai", "moonshot", "zhipu", "minimax", "dashscope", "alibaba", "perplexity", "cohere",
+  "opencode", "opencode-go", "opencode-zen", "opencode-cloud",
 ]);
 const fastName = /\b(?:haiku|flash|mini|nano|lite|fast|hydrogen|argon|small|turbo|micro|scout|instant|air|spark)\b/i;
 const flagshipName = /\b(?:opus|gpt[ -]?(?:[56]|4o|4\.1)|astra|o[134]|pro|neon|carbon|ultra|max|reasoner|grok[ -]?[34]|r1|v3|large|kimi[ -]?k\d|glm[ -]?[45]|minimax[ -]?m\d|maverick|magistral|command[ -]?a|nova[ -]?(?:pro|premier))\b/i;
@@ -34,12 +37,21 @@ const workerName = /\b(?:worker|astra|codex|sonnet|devstral|codestral|coder|grok
 const orchestratorName = /\b(?:neon|pro|gpt[ -]?(?:5|4\.1)|o[34]|grok[ -]?[34]|mistral[ -]?large|kimi[ -]?k\d|glm[ -]?[45]|v3)\b/i;
 
 function isLocalModel(provider: string, model: CatalogModel, normalizedName: string): boolean {
-  if (localPrefix.test(provider) || localPrefix.test(model.id)) return true;
+  if (/^opencode-(go|zen|cloud)(?:$|[ .:/_-])/i.test(provider)) return false;
+  if (localPrefix.test(provider)) return true;
   if (/^opencode(?:$|[ .:/_-])/i.test(provider)) {
     const upstream = model.id.split("/", 1)[0].toLowerCase();
     if (model.id.includes("/") && cloudProviders.has(upstream)) return false;
+    return (model.id.includes("/") && localPrefix.test(upstream)) ||
+      model.tags?.some(tag => tag.toLowerCase() === "local") === true ||
+      /[(,]\s*local\s*[,)]/i.test(model.label);
   }
-  return /^(?:custom|opencode)(?:$|[ .:/_-])/i.test(provider) && localFamily.test(normalizedName);
+  const normalizedProvider = provider.trim().toLowerCase();
+  if (cloudProviders.has(normalizedProvider) || cloudProviders.has(normalizedProvider.split(/[:/]/, 1)[0])) {
+    return false;
+  }
+  return localPrefix.test(model.id) ||
+    (/^custom(?:$|[ .:/_-])/i.test(provider) && localFamily.test(normalizedName));
 }
 
 function classifyTier(provider: string, model: CatalogModel, hasOpus: boolean): TierGroup {

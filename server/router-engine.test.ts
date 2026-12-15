@@ -5,13 +5,13 @@ import { RouterSettingsSchema } from "../shared/settings";
 import { CatalogProviderSchema, ModelTierSchema, type CatalogProvider, type ModelTier } from "../shared/types";
 import { createHealthProber } from "./health-probe";
 import { createUsageReader } from "./usage-reader";
-import { evaluateAllTiersHealth, evaluateRoute, findTierForRequest, resolveTargetMode, resolveTargetThinking } from "./router-engine";
+import { evaluateAllTiersHealth, evaluateRoute, findTierForRequest, isReadOnlyMode, resolveTargetMode, resolveTargetThinking } from "./router-engine";
 
 const source = { provider: "one", model: "asked", modeId: "plan", thinkingOptionId: "extra_high" };
 const alternative = { provider: "two", model: "backup", modeId: "build" };
 const catalog: CatalogProvider[] = [
   CatalogProviderSchema.parse({ id: "one", label: "One", status: "available",
-    modes: [{ id: "audit", label: "Audit", permissionTier: "safe" }],
+    modes: [{ id: "audit", label: "Audit", permissionTier: "planning" }],
     models: [{ id: "asked", label: "Asked", aliases: ["alias"] }] }),
   CatalogProviderSchema.parse({ id: "two", label: "Two", status: "available",
     modes: [{ id: "build", label: "Write", isUnattended: true }, { id: "reviewer", label: "Read" }],
@@ -109,8 +109,8 @@ test("cross-tier fallback is opt-in, respects local-only and terminates cycles",
   assert.equal(exhausted.checked.length, 3);
 });
 
-test("read-only sources can never escalate, including custom safe permission tiers", () => {
-  for (const modeId of ["plan", "reviewer", "safe", "planning", "audit"]) {
+test("read-only sources can never escalate, including custom planning tiers", () => {
+  for (const modeId of ["plan", "reviewer", "planning", "audit"]) {
     const src = { ...source, modeId };
     assert.equal(resolveTargetMode(src, alternative, catalog), "reviewer");
     const writeOnly = structuredClone(catalog);
@@ -279,8 +279,8 @@ test("catalog tiers beat mode names and explicit overrides never escalate read-o
   assert.equal(select("build", "missing"), "accept-edits");
   for (const mode of ["full-access", "worker"]) {
     assert.equal(select("build", mode), mode);
-    for (const readOnly of ["plan", "reviewer", "safe", "audit"]) {
-      assert.equal(select(readOnly, mode), "default");
+    for (const readOnly of ["plan", "reviewer", "audit"]) {
+      assert.equal(select(readOnly, mode), undefined);
     }
   }
   clone[1].modes = [{ id: "reviewer", label: "Unsafe", permissionTier: "moderate" },
@@ -289,7 +289,7 @@ test("catalog tiers beat mode names and explicit overrides never escalate read-o
   clone[1].modes = [];
   assert.equal(select("plan", "reviewer"), undefined);
   assert.equal(select("build", "full-access"), "full-access");
-  assert.equal(select("default", "worker"), "worker");
+  assert.equal(select("default", "worker"), undefined);
 });
 
 test("a provider with only higher permissions cannot be selected by implicit default", async () => {
@@ -371,4 +371,30 @@ test("usageReader does not misclassify 15h as 5h and deduplicates duplicate wind
       { id: "15h", kind: "other", remainingPct: 90 },
     ],
   );
+});
+
+test("Paseo 0.20.3 safe defaults remain writable and separate from planning", async () => {
+  const providers = structuredClone(catalog);
+  const modes = ["default", "plan", "accept-edits", "auto", "full-access"].map(id => ({
+    id, label: id, permissionTier: ["default", "plan"].includes(id) ? "safe" : undefined,
+  }));
+  for (const provider of providers) provider.modes = modes;
+  assert.equal(isReadOnlyMode("default", providers[0]), false);
+  assert.equal(isReadOnlyMode("safe"), false);
+  assert.equal(isReadOnlyMode("plan", providers[0]), true);
+  for (const modeId of ["default", "accept-edits", "auto", "full-access"]) {
+    assert.equal(resolveTargetMode(source, { ...alternative, modeId }, providers), "plan");
+    assert.equal(resolveTargetMode({ ...source, modeId: "default" }, { ...alternative, modeId }, providers), "default");
+  }
+  providers[1].modes = modes.filter(mode => mode.id !== "plan");
+  assert.equal((await evaluateRoute({ ...context(["one"]), catalog: providers })).action, "exhausted");
+});
+
+test("explicit writable targets cannot turn a safe default into a broader mode", () => {
+  const providers = structuredClone(catalog);
+  providers[0].modes = [{ id: "default", label: "Default", permissionTier: "safe" }];
+  for (const modeId of ["accept-edits", "auto", "full-access"]) {
+    providers[1].modes = [{ id: modeId, label: modeId, permissionTier: "safe" }];
+    assert.equal(resolveTargetMode({ ...source, modeId: "default" }, { ...alternative, modeId }, providers), undefined);
+  }
 });

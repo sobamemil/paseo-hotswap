@@ -6,7 +6,7 @@ import path from "node:path";
 import { z } from "zod";
 import { PLUGIN_ID } from "../shared/constants";
 import {
-  candidateKey, CooldownEntrySchema, RoutingEventSchema,
+  candidateKey, CooldownEntrySchema, LegacyRoutingEventKindSchema, RoutingEventSchema,
   type CooldownEntry, type LimitReason, type RoutingEvent,
 } from "../shared/types";
 
@@ -54,13 +54,27 @@ export interface CooldownStore {
 
 const normalizeKey = (key: string) => key.trim().toLowerCase();
 
+const legacyKinds = new Set<string>(LegacyRoutingEventKindSchema.options);
+
+function recentHistory(events: RoutingEvent[]): RoutingEvent[] {
+  return events.sort((a, b) => Date.parse(b.at) - Date.parse(a.at)).slice(0, 100);
+}
+
 const stateSchema = z.object({
   revision: z.number().int().nonnegative().default(0),
   cooldowns: z.array(CooldownEntrySchema),
-  history: z.array(RoutingEventSchema),
+  history: z.array(z.unknown()),
+  recoveryHistory: z.array(z.unknown()).optional(),
   handledTurnIds: z.array(z.string()).default([]),
   relayedOriginIds: z.array(z.string()).default([]),
-});
+}).transform(({ history, recoveryHistory = [], ...state }) => ({
+  ...state,
+  // One unknown event must not invalidate the cooldowns or the other history entries.
+  history: recentHistory([...history, ...recoveryHistory].flatMap(value => {
+    const event = RoutingEventSchema.safeParse(value);
+    return event.success ? [event.data] : [];
+  })),
+}));
 type State = z.infer<typeof stateSchema>;
 function empty(): State {
   return { revision: 0, cooldowns: [], history: [], handledTurnIds: [], relayedOriginIds: [] };
@@ -102,7 +116,10 @@ export function createCooldownStore(options: { stateDir?: string } = {}): Cooldo
     try { await directory.chmod(0o700); } finally { await directory.close(); }
     const tmp = file + "." + process.pid + "." + randomUUID() + ".tmp";
     try {
-      await writeFile(tmp, JSON.stringify(next), { mode: 0o600, flag: "wx" });
+      const history = next.history.filter(event => legacyKinds.has(event.kind));
+      const recoveryHistory = next.history.filter(event => !legacyKinds.has(event.kind));
+      const persisted = { ...next, history, ...(recoveryHistory.length ? { recoveryHistory } : {}) };
+      await writeFile(tmp, JSON.stringify(persisted), { mode: 0o600, flag: "wx" });
       await rename(tmp, file);
     } catch (err) {
       await unlink(tmp).catch(() => undefined);
@@ -135,7 +152,6 @@ export function createCooldownStore(options: { stateDir?: string } = {}): Cooldo
     load: () => enqueue(async () => {
       try {
         const loaded = stateSchema.parse(JSON.parse(await readState()));
-        loaded.history = loaded.history.slice(0, 100);
         loaded.handledTurnIds = [...new Set(loaded.handledTurnIds)].slice(-500);
         state = loaded;
       } catch (err) {
@@ -172,8 +188,7 @@ export function createCooldownStore(options: { stateDir?: string } = {}): Cooldo
     pruneExpired: (now = new Date()) => remove(row => !(Date.parse(row.expiresAt) > now.getTime())),
     recordEvent: event => change(draft => {
       const row = RoutingEventSchema.parse({ ...event, id: randomUUID(), at: event.at ?? new Date().toISOString() });
-      draft.history.unshift(row);
-      draft.history.length = Math.min(draft.history.length, 100);
+      draft.history = recentHistory([row, ...draft.history]);
       return row;
     }),
     hasHandledTurn: key => state.handledTurnIds.includes(key),

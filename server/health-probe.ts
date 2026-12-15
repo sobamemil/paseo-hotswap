@@ -35,6 +35,7 @@ function catalog(snapshot: PaseoProviderSnapshotResult): CatalogProvider[] {
       models: [...(entry.models ?? [])]
         .sort((a, b) => Number(b.isDefault === true) - Number(a.isDefault === true))
         .map(model => ({
+          ...("tags" in model && Array.isArray(model.tags) && model.tags.includes("local") ? { tags: ["local"] } : {}),
           id: model.id, label: model.label ?? model.id, aliases: [...(model.aliases ?? [])],
           thinkingOptions: (model.thinkingOptions ?? []).map(option => ({
             id: option.id, label: option.label ?? option.id,

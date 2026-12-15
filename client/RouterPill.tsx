@@ -11,7 +11,7 @@ import { changesSubscription, clearCooldownRpc, getAgentRouteRpc, getCatalogRpc,
 import { METADATA_NS, PLUGIN_ID } from "../shared/constants";
 import { candidateKey, canonicalModelKey, splitCandidateKey } from "../shared/types";
 import { routerSettings } from "../shared/settings";
-import { activeModelDisplay, mergeAgentRoute, resolvePillPresentation } from "./pill-presentation";
+import { activeModelDisplay, mergeAgentRoute, resolvePillPresentation, shouldInvalidateRevision } from "./pill-presentation";
 import { formatCountdown, messages } from "./i18n";
 
 // Isolate cache entries for different hosts sharing one client.
@@ -30,7 +30,8 @@ export function useRouterState(hostId: string, dashboard = false) {
     throwOnError: false,
   });
   const subscription = useSubscription(changesSubscription, {}, ({ revision }) => {
-    if (revision !== state.data?.revision) {
+    const cached = client.getQueryData<{ revision: number }>(queryKey);
+    if (shouldInvalidateRevision(client, hostId, revision, cached?.revision)) {
       void client.invalidateQueries({ queryKey });
       void client.invalidateQueries({ queryKey: [...routerKey(hostId), "agent-route"] });
     }
@@ -211,7 +212,7 @@ function RouterPopover({ agentId, host, theme, layout, close, openScreen }: Plug
 
 const PillAccentContext = React.createContext<string>("");
 
-function RunningPillIcon({ color }: PluginIconProps) {
+function RunningPillIcon({ size = 14, color }: PluginIconProps) {
   const accent = React.useContext(PillAccentContext) || color;
   const [progress] = useState(() => new Animated.Value(0));
   useEffect(() => {
@@ -223,7 +224,6 @@ function RunningPillIcon({ color }: PluginIconProps) {
   }, [progress]);
 
   const rotate = progress.interpolate({ inputRange: [0, 1], outputRange: ["0deg", "360deg"] });
-  const size = 14;
   const dot = size * 0.42;
   const ring = {
     position: "absolute", width: size, height: size, borderRadius: size / 2, borderWidth: 1.5,

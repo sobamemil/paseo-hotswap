@@ -1,12 +1,12 @@
 import assert from "node:assert/strict";
-import { mkdtemp, readdir, rm, stat } from "node:fs/promises";
+import { mkdtemp, readdir, rm, stat, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import test, { type TestContext } from "node:test";
 import type { PaseoAgent, PaseoApi, PaseoWorkspaceAgentCreateOptions } from "@getpaseo/client";
 import { RouterSettingsSchema } from "../shared/settings";
 import { CatalogProviderSchema } from "../shared/types";
 import { createCooldownStore } from "./cooldown-store";
-import { NS, readValidatedFailbackContext } from "./handoff";
+import { NS, readValidatedFailbackContext, writeFailbackContextFile } from "./handoff";
 import { createRecoveryScheduler } from "./recovery-scheduler";
 import { createUsageReader, type UsageResetObserver } from "./usage-reader";
 
@@ -38,7 +38,12 @@ async function fixture(t: TestContext) {
   const counts = { usage: 0, health: 0, list: 0 };
   const blocked = new Set<string>();
   const exhausted = new Set<string>();
-  const controls = { onRead: () => {}, probeThrows: false, replacement: "live", usageFailure: "" };
+  const controls = {
+    onRead: () => {}, onList: () => {}, onRecordEvent: (_kind: string, _toKey: string | null) => {},
+    probeThrows: false, replacement: "live", usageFailure: "",
+    pageTwo: false, cursorLoop: false, listFailures: 0, noticesOnly: false,
+  };
+  const cursors: (string | undefined)[] = [];
   const reader = createUsageReader();
   const failedApi = { providers: { listUsage: async () => {
     if (controls.usageFailure === "timeout") return new Promise(() => {});
@@ -46,7 +51,17 @@ async function fixture(t: TestContext) {
   } } } as unknown as PaseoApi;
   let observe: UsageResetObserver | undefined;
   const paseo = { agents: {
-    list: async () => { counts.list++; return { entries: [{ agent: snapshot }] }; },
+    list: async ({ page }: { page?: { cursor?: string } }) => {
+      counts.list++;
+      cursors.push(page?.cursor);
+      if (controls.listFailures > 0) {
+        controls.listFailures--;
+        throw new Error("Agent list temporarily unavailable");
+      }
+      controls.onList();
+      if (controls.pageTwo && !page?.cursor) return { entries: [], pageInfo: { nextCursor: "next" } };
+      return { entries: [{ agent: snapshot }], pageInfo: { nextCursor: controls.cursorLoop ? "next" : null } };
+    },
     ref: (id: string) => ({
       refresh: async () => {
         if (id === "other") {
@@ -60,6 +75,7 @@ async function fixture(t: TestContext) {
       timeline: {
         refetch: async () => {
           controls.onRead();
+          if (controls.noticesOnly) return { entries: [{ item: { type: "plugin", kind: "priority_failback" } }] };
           return { entries: [{ item: { type: "user_message", text: "find the diagram" } }] };
         },
         append: async (item: { data: { kind: string } }) => { notices.push(item.data.kind); },
@@ -71,8 +87,15 @@ async function fixture(t: TestContext) {
       return { id: "restored" };
     },
   } } as unknown as PaseoApi;
+  const schedulerStore: typeof store = {
+    ...store,
+    recordEvent: async event => {
+      controls.onRecordEvent(event.kind, event.toKey);
+      return store.recordEvent(event);
+    },
+  };
   const scheduler = createRecoveryScheduler({
-    store, handoffsDir, getSettings: async () => settings,
+    store: schedulerStore, handoffsDir, getSettings: async () => settings,
     now: () => clock.now, bufferMilliseconds: 100,
     systemPrompts: new Map([[snapshot.id, "original system prompt"]]),
     healthProber: {
@@ -110,7 +133,7 @@ async function fixture(t: TestContext) {
   const observeUsage = () => observe?.({ provider: "alpha", model: "high", resetsAt: new Date(resetAt).toISOString() });
   const fire = async () => { clock.now = resetAt + 100; await scheduler.tick(); };
   return { scheduler, snapshot, settings, store, created, notices, controls, counts, clock, resetAt,
-    handoffsDir, blocked, exhausted, cooldown, observeUsage, fire };
+    handoffsDir, blocked, exhausted, cooldown, observeUsage, fire, cursors };
 }
 
 test("precision reset prunes, invalidates, verifies and restores an idle read-only chat without a prompt", async t => {
@@ -313,5 +336,149 @@ test("restore across a configured fallback chain but never cross a local-only bo
     await f.cooldown();
     await f.fire();
     assert.equal(f.created.length, localOnly ? 0 : 1);
+  }
+});
+
+test("consecutive failbacks preserve earlier context with or without intervening turns", async t => {
+  for (const noticesOnly of [true, false]) {
+    const f = await fixture(t);
+    const prior = await writeFailbackContextFile("original", [
+      { type: "user_message", text: "keep the original design" },
+    ], f.handoffsDir);
+    f.controls.noticesOnly = noticesOnly;
+    f.snapshot.provider = "beta";
+    f.snapshot.model = "middle";
+    f.snapshot.metadata = { ...f.snapshot.metadata, [NS + "failbackFrom"]: "original",
+      [NS + "failbackContextPath"]: prior.contextPath };
+    await f.cooldown();
+    await f.fire();
+    assert.equal(f.created[0].config.provider, "alpha/high");
+    const file = f.created[0].metadata?.[NS + "failbackContextPath"];
+    assert.notEqual(file, prior.contextPath);
+    const value = await readValidatedFailbackContext(file, f.handoffsDir, f.snapshot.id);
+    assert.ok(value?.includes("keep the original design"));
+    assert.equal(value?.includes("find the diagram"), !noticesOnly);
+    if (noticesOnly) assert.equal(value, await readValidatedFailbackContext(prior.contextPath, f.handoffsDir, "original"));
+  }
+});
+
+test("list pagination reaches later chats and terminates on repeated cursors", async t => {
+  const f = await fixture(t);
+  f.controls.pageTwo = true;
+  f.controls.cursorLoop = true;
+  await f.cooldown();
+  await f.fire();
+  assert.deepEqual(f.cursors, [undefined, "next"]);
+  assert.equal(f.created.length, 1);
+});
+
+test("transient usage, health and listing failures retain due resets without duplicate events", async t => {
+  for (const failure of ["usage", "probe", "list"]) {
+    const f = await fixture(t);
+    if (failure === "usage") f.controls.usageFailure = "error";
+    if (failure === "probe") f.controls.probeThrows = true;
+    if (failure === "list") f.controls.listFailures = 1;
+    await f.cooldown();
+    await f.fire();
+    assert.equal(f.scheduler.getNextScheduledAt(), f.clock.now + 15_000, failure);
+    assert.equal(f.created.length, 0);
+    f.controls.usageFailure = "";
+    f.controls.probeThrows = false;
+    f.clock.now += 15_000;
+    await f.scheduler.tick();
+    assert.equal(f.created.length, 1);
+    assert.deepEqual(f.store.listHistory().map(event => event.kind), ["priority_failback", "quota_recovered"]);
+    assert.equal(f.scheduler.getNextScheduledAt(), null);
+  }
+});
+
+test("repeated listing errors back off three times and stop", async t => {
+  const f = await fixture(t);
+  f.controls.listFailures = 10;
+  f.observeUsage();
+  await f.fire();
+  for (const delay of [15_000, 30_000, 60_000]) {
+    assert.equal(f.scheduler.getNextScheduledAt(), f.clock.now + delay);
+    f.clock.now += delay;
+    await f.scheduler.tick();
+  }
+  assert.equal(f.counts.list, 4);
+  assert.equal(f.scheduler.getNextScheduledAt(), null);
+  assert.equal(f.created.length, 0);
+});
+
+test("clearing a reset while agent listing is in flight prevents stale recovery events, queuing and failback", async t => {
+  for (const scenario of ["clearIdle", "clearAllIdle", "clearBusy", "partialClear"] as const) {
+    const f = await fixture(t);
+    if (scenario === "clearBusy") f.snapshot.status = "running";
+    if (scenario === "partialClear") {
+      f.snapshot.provider = "beta";
+      f.snapshot.model = "middle";
+    }
+    await f.cooldown(true, 0);
+    if (scenario === "partialClear") await f.cooldown(true, 1);
+    f.controls.onList = () => {
+      if (scenario === "clearAllIdle") f.scheduler.clearAllResets();
+      else f.scheduler.clearReset("alpha::high");
+    };
+    await f.fire();
+    if (scenario === "partialClear") {
+      const recovered = f.store.listHistory().filter(event => event.kind === "quota_recovered");
+      assert.deepEqual(recovered.map(event => event.toKey), ["beta::middle"]);
+      assert.equal(f.created.length, 0);
+    } else {
+      assert.deepEqual(f.store.listHistory(), [], scenario);
+      assert.equal(f.created.length, 0, scenario);
+      assert.equal(f.scheduler.hasPendingFailback(f.snapshot.id), false, scenario);
+    }
+    assert.equal(f.scheduler.getNextScheduledAt(), null, scenario);
+  }
+});
+
+test("transient persistence failure retries unfinished recoveries without dropping resets or duplicating events", async t => {
+  const f = await fixture(t);
+  await f.cooldown(true, 0);
+  await f.cooldown(true, 1);
+  let failSecond = true;
+  let quotaCalls = 0;
+  f.controls.onRecordEvent = (kind) => {
+    if (kind !== "quota_recovered") return;
+    quotaCalls++;
+    if (failSecond && quotaCalls === 2) {
+      failSecond = false;
+      throw new Error("Disk temporarily unavailable");
+    }
+  };
+  await f.fire();
+  const afterFirst = f.store.listHistory().filter(event => event.kind === "quota_recovered");
+  assert.deepEqual(afterFirst.map(event => event.toKey), ["alpha::high"]);
+  assert.equal(f.created.length, 0);
+  assert.equal(f.scheduler.getNextScheduledAt(), f.clock.now + 15_000);
+
+  f.clock.now += 15_000;
+  await f.scheduler.tick();
+  const afterRetry = f.store.listHistory().filter(event => event.kind === "quota_recovered");
+  assert.deepEqual(afterRetry.map(event => event.toKey).sort(), ["alpha::high", "beta::middle"]);
+  assert.equal(f.created.length, 1);
+  assert.equal(f.created[0].config.provider, "alpha/high");
+  assert.equal(f.scheduler.getNextScheduledAt(), null);
+});
+
+test("inherited context stays within 64 KB across turns and ignores oversized inputs", async t => {
+  for (const oversized of [false, true]) {
+    const f = await fixture(t);
+    const prior = await writeFailbackContextFile("original", [], f.handoffsDir);
+    const content = "previous: " + "가".repeat(oversized ? 22_000 : 21_840);
+    await writeFile(prior.contextPath, content);
+    f.snapshot.metadata = { ...f.snapshot.metadata, [NS + "failbackFrom"]: "original",
+      [NS + "failbackContextPath"]: prior.contextPath };
+    await f.cooldown();
+    await f.fire();
+    const file = f.created[0].metadata?.[NS + "failbackContextPath"];
+    const value = await readValidatedFailbackContext(file, f.handoffsDir, f.snapshot.id);
+    assert.ok(value && value.includes("find the diagram"));
+    assert.equal(value.includes("previous: "), !oversized);
+    assert.ok(Buffer.byteLength(value) <= 64 * 1024);
+    assert.ok(!value.includes("�"));
   }
 });

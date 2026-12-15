@@ -185,14 +185,28 @@ export async function writeFailbackContextFile(
   id: string,
   items: AgentTimelineItem[],
   customDir?: string,
+  inherited?: string | null,
 ): Promise<{ contextPath: string; overflowPath?: string }> {
   const dir = await prepareHandoffDirectory(customDir);
-  const inline = renderInlineTranscript(items);
+  const hasTurns = items.some(item =>
+    (item.type === "user_message" || item.type === "assistant_message") && item.text.trim());
+  const inline = renderInlineTranscript(inherited && !hasTurns ? [] : items);
   const overflowPath = inline.truncated ? await transcriptFile(id, items, dir) : undefined;
   const idSafe = id.replace(/[^\w-]/g, "_").slice(0, 88);
   const contextPath = join(dir, idSafe + "-failback-" + Date.now() + "-" + randomUUID().slice(0, 8) + ".md");
   try {
-    const content = buildFailbackSystemContext(inline.context, overflowPath);
+    // Notice-only sessions should not wrap the same transcript again on every hop.
+    let content = buildFailbackSystemContext(inline.context, overflowPath);
+    if (inherited && !hasTurns) {
+      content = inherited;
+    } else if (inherited) {
+      const room = MAX_FAILBACK_CONTEXT_BYTES - Buffer.byteLength(content) - 2;
+      const previous = Buffer.from(inherited);
+      const prefix = previous.length <= room ? inherited
+        : previous.subarray(0, room - 3).toString("utf8").replace(/\uFFFD+$/, "") + "…";
+      content = prefix + "\n\n" + content;
+    }
+    if (Buffer.byteLength(content) > MAX_FAILBACK_CONTEXT_BYTES) throw new Error("Failback context too large");
     await writeFile(contextPath, content, { mode: 0o600, flag: "wx" });
     return overflowPath ? { contextPath, overflowPath } : { contextPath };
   } catch (error) {
