@@ -101,6 +101,7 @@ test("completed replies must be standalone error notices, not explanations or co
     "You’ve hit your 5-hour limit", "Monthly quota reached", "Budget exceeded", "Overloaded"]) {
     assert(completed(reply(text)), text);
   }
+  assert.equal(completed(reply("429 files processed, 402 skipped.")), null);
   assert.equal(completed({ type: "tool_call" }, reply("HTTP 429")), null);
   assert.equal(completed({ type: "error", message: "server reported 429" }, reply("Done"))?.reason, "rate_limit");
   assert.equal(detectLimitFailure({ outcome: { kind: "failed", error: { message: "failed" } },
@@ -118,7 +119,7 @@ for (const prefix of ["agent executor error: generating and executing", "failed 
   });
 }
 
-for (const message of ["HTTP 402 usage balance exhausted", "402: denied", "balance exhausted", "usage balance exhausted"]) {
+for (const message of ["HTTP 402 usage balance exhausted", "402: billing denied", "balance exhausted", "usage balance exhausted"]) {
   test("spend cap: " + message, () => {
     assert.equal(failed(message)?.reason, "spend_cap");
     assert.equal(completed({ type: "assistant_message", text: message })?.reason, "spend_cap");
@@ -140,9 +141,32 @@ for (const message of ["at line 402", "port 402", "402 files processed", "402"])
 
 test("402 needs status context or a billing stop notice", () => {
   for (const text of ["HTTP 402", "402 Payment Required", "status 402", "status: 402", "code 402",
-    "request failed (402)", "402: denied", "402 usage depleted", "402 balance low"]) {
+    "payment failed (402)", "Error: 402: denied", "402 usage depleted", "402 balance low"]) {
     assert.equal(failed(text)?.reason, "spend_cap", text);
   }
   assert.equal(failed("denied", "402")?.reason, "spend_cap");
   assert.equal(completed({ type: "assistant_message", text: "402 usage depleted" })?.reason, "spend_cap");
 });
+
+for (const text of ["Failed to compile src/index.ts(402): unexpected token", "request failed (402)"]) {
+  test("reject ambiguous parenthesized number: " + text, () => assert.equal(failed(text), null));
+}
+
+for (const text of ["HTTP 402 can occur when billing is disabled.", "402 files processed, 429 skipped.",
+  "HTTP 429 can occur when throttled.", "HTTP 429 files skipped.", "402: denied"]) {
+  test("ignore explanatory or ambiguous closing text: " + text, () => {
+    assert.equal(completed({ type: "assistant_message", text }), null);
+  });
+}
+
+for (const [text, reason] of [
+  ["HTTP/2 402", "spend_cap"], ["Error: 402: denied", "spend_cap"],
+  ["unknown model key MODEL_PLACEHOLDER_M535: model not found", "provider_unreachable"],
+] as const) {
+  test("recognize standalone notice: " + text, () => {
+    const reply = { type: "assistant_message", text };
+    assert.equal(completed(reply)?.reason, reason);
+    assert.equal(completed({ type: "tool_call" }, reply), null);
+    assert.equal(failed(text)?.reason, reason);
+  });
+}

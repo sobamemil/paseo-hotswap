@@ -66,7 +66,7 @@ export function parseResetTimestamp(text: string, observedAt: Date): Date | null
   return clock && (clock[5] || clock[6]) ? wallClock(clock, observedAt) : null;
 }
 
-const paymentStatus = /\b(?:HTTP\s+|status:?\s+|code\s+)402\b|\(402\)|^\s*(?:\[System Error\]\s*)?402(?::|\s+(?:payment|usage|balance)\b)/i;
+const paymentStatus = /\b(?:HTTP(?:\/\d+(?:\.\d+)?)?|status|code):?\s+\(?402\b|\bError:\s*402:|\b(?:billing|payment|usage|balance)(?:\s+failed)?\s*\(402\)|(?:\b402|\(402\))(?::\s*|\s+)(?:billing|payment|usage|balance)\b/i;
 const contextError = /\b(?:context (?:length|window)|(?:prompt|input) (?:is )?too long|maximum context|too many tokens)\b/i;
 const patterns: [LimitReason, RegExp][] = [
   ["monthly_allowance", /\b(?:monthly\b.{0,120}\b(?:allowance|quota|limit)|reached your monthly)\b/i],
@@ -80,7 +80,7 @@ const patterns: [LimitReason, RegExp][] = [
 
 // Completed turns may legitimately discuss provider failures. Only a short
 // standalone stop notice is evidence without an error event.
-const stopNotice = /^(?:\[System Error\]|Error:|402|(?:Usage )?balance exhausted|HTTP\s+\d{3}|You(?:['’]?ve| have)\s+(?:hit|reached)|(?:Monthly|Weekly|Daily|Session|Usage|Rate)\s+(?:allowance|limit|quota)|Quota\s+(?:exceeded|reached|exhausted)|Too many requests|Service unavailable|Temporarily unavailable|Overloaded|Insufficient quota|Credit balance|Spending cap|Budget\s+(?:reached|exceeded|exhausted))(?=$|[\s.,:!(])/i;
+const stopNotice = /^(?:\[System Error\]|Error:|402(?=(?::\s*|\s+)(?:billing|payment|usage|balance)\b)|unknown model key [\w.-]+: model not found|(?:Usage )?balance exhausted|HTTP(?:\/\d+(?:\.\d+)?)?\s+\d{3}|You(?:['’]?ve| have)\s+(?:hit|reached)|(?:Monthly|Weekly|Daily|Session|Usage|Rate)\s+(?:allowance|limit|quota)|Quota\s+(?:exceeded|reached|exhausted)|Too many requests|Service unavailable|Temporarily unavailable|Overloaded|Insufficient quota|Credit balance|Spending cap|Budget\s+(?:reached|exceeded|exhausted))(?=$|[\s.,:!(])/i;
 
 function isStopNotice(text: string) {
   const message = text.trim();
@@ -88,7 +88,7 @@ function isStopNotice(text: string) {
   const prefix = stopNotice.exec(message)?.[0];
   if (!prefix) return false;
   const rest = message.slice(prefix.length);
-  return !/^\s*(?:[:,-]\s*)?(?:(?:errors?|responses?)\s+)?(?:means?|is|are|refers? to|indicates?|occurs?|happens?|explained)\b/i.test(rest);
+  return !/^\s*(?:[:,-]\s*)?(?:(?:errors?|responses?)\s+)?(?:(?:can|may|could|might)\s+|files?\b|means?|is|are|refers? to|indicates?|occurs?|happens?|explained)\b/i.test(rest);
 }
 
 function isItem(item: unknown): item is Record<string, unknown> {
