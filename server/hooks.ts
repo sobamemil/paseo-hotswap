@@ -144,9 +144,12 @@ export function registerHooks(
     try {
       // Keep evaluation side-effect free: a late resolution must not report a reroute.
       const { provider } = request.config;
-      let model = request.config.model?.trim();
+      let model: string | undefined;
       let catalog: CatalogProvider[] = [];
-      const cooling = () => provider && model && findModelCooldown(store, provider, model, catalog);
+      // Until the catalog resolves, the request may name an alias or omit the model.
+      const cooling = () => provider && (model
+        ? findModelCooldown(store, provider, model, catalog)
+        : store.listActive().some(row => row.provider.toLowerCase() === provider.toLowerCase()));
       // Leave time to handle the reader timeout before the outer hook deadline.
       const usageDeadline = Date.now() + PREFLIGHT_HARD_CAP_MS - 100;
       const decisionPromise = decide(request, paseo, (resolved, providers) => {

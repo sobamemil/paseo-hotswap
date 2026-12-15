@@ -1815,3 +1815,28 @@ for (const scenario of ["exhausted", "healthy", "alias", "abort", "timeout", "un
     }
   });
 }
+
+for (const model of ["short", undefined]) {
+  test("slow catalog extends cooled provider lookup for " + (model ?? "default model"), async t => {
+    const { services, invoke, cool, dir, store, paseo } = await fixture(t);
+    await cool();
+    const catalog = await services.healthProber.getCatalogProviders(paseo);
+    catalog[0].models[0].aliases = ["short"];
+    services.healthProber.getCatalogProviders = async () => {
+      await new Promise(resolve => setTimeout(resolve, 1650));
+      return catalog;
+    };
+    t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: Date.now() });
+    const pending = invoke("agent.create.before", {
+      request: { workspaceId: null, config: { provider: "alpha", model, cwd: dir } },
+    });
+    await flushPreflight();
+    t.mock.timers.tick(1500);
+    await flushPreflight();
+    t.mock.timers.tick(150);
+    const result = await pending;
+    t.mock.timers.reset();
+    assert.equal(result?.config.provider, "beta");
+    await eventually(() => store.listHistory().some(row => row.kind === "preflight_reroute"));
+  });
+}
