@@ -1,16 +1,16 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useState } from "react";
 import { Pressable, Text, View } from "react-native";
 import {
   useAgent, useRpc, useSettings, useSubscription, useTranslation,
   type PluginComposerPillItemProps, type PluginComposerPillPopoverProps,
 } from "@getpaseo/plugin/client";
-import { ComposerPill, Icon, ProviderIcon, useToast, type PluginIconProps } from "@getpaseo/plugin/client/ui";
+import { ComposerPill, Icon, ProviderIcon, useToast } from "@getpaseo/plugin/client/ui";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { changesSubscription, clearCooldownRpc, getCatalogRpc, getStateRpc } from "../shared/rpc";
+import { changesSubscription, clearCooldownRpc, getAgentRouteRpc, getCatalogRpc, getStateRpc } from "../shared/rpc";
 import { METADATA_NS, PLUGIN_ID } from "../shared/constants";
 import { candidateKey, canonicalModelKey, splitCandidateKey } from "../shared/types";
 import { routerSettings } from "../shared/settings";
-import { activeModelDisplay, resolvePillPresentation } from "./pill-presentation";
+import { activeModelDisplay, mergeAgentRoute, resolvePillPresentation } from "./pill-presentation";
 import { formatCountdown, messages } from "./i18n";
 
 // Isolate cache entries for different hosts sharing one client.
@@ -26,21 +26,24 @@ export function useRouterState(hostId: string, dashboard = false) {
     queryKey, queryFn: () => getState({}),
     staleTime: 10_000,
     refetchInterval: dashboard ? 15_000 : 60_000,
+    throwOnError: false,
   });
   const subscription = useSubscription(changesSubscription, {}, ({ revision }) => {
     if (revision !== state.data?.revision) {
       void client.invalidateQueries({ queryKey });
+      void client.invalidateQueries({ queryKey: [...routerKey(hostId), "agent-route"] });
     }
   });
   const [now, setNow] = useState(Date.now);
-  const hasCooldowns = Boolean(state.data?.cooldowns.length);
+  const rawCooldowns = Array.isArray(state.data?.cooldowns) ? state.data.cooldowns : [];
+  const hasCooldowns = rawCooldowns.length > 0;
   useEffect(() => {
     if (!hasCooldowns) return;
     setNow(Date.now());
     const timer = setInterval(() => setNow(Date.now()), dashboard ? 1000 : 15_000);
     return () => clearInterval(timer);
   }, [hasCooldowns, dashboard]);
-  const cooldowns = state.data?.cooldowns.filter(entry => Date.parse(entry.expiresAt) > now) ?? [];
+  const cooldowns = rawCooldowns.filter(entry => Date.parse(entry.expiresAt) > now);
   return { state, cooldowns, now, subscription };
 }
 
@@ -48,16 +51,38 @@ export function useCatalog(hostId: string) {
   const getCatalog = useRpc(getCatalogRpc);
   return useQuery({
     queryKey: [...routerKey(hostId), "catalog"],
-    queryFn: () => getCatalog({}), staleTime: 60_000, refetchInterval: 120_000,
+    queryFn: () => getCatalog({}),
+    staleTime: 60_000,
+    refetchInterval: 120_000,
+    throwOnError: false,
+  });
+}
+
+function useAgentRoute(agentId: string, hostId: string, dashboard = false) {
+  const getAgentRoute = useRpc(getAgentRouteRpc);
+  return useQuery({
+    queryKey: [...routerKey(hostId), "agent-route", agentId],
+    queryFn: () => getAgentRoute({ agentId }),
+    enabled: Boolean(agentId),
+    staleTime: 15_000,
+    refetchInterval: dashboard ? 10_000 : 30_000,
+    retry: 1,
+    throwOnError: false,
   });
 }
 
 function useRoutingInfo(agentId: string, hostId: string, dashboard = false) {
-  const provider = useAgent(agentId, agent => agent.provider);
-  const model = useAgent(agentId, agent => agent.model);
-  const source = useAgent(agentId, agent => agent.metadata[METADATA_NS + "routedFrom"]);
+  const liveProvider = useAgent(agentId, agent => agent?.provider ?? null);
+  const liveModel = useAgent(agentId, agent => agent?.model ?? null);
+  const liveSource = useAgent(agentId, agent => agent?.metadata?.[METADATA_NS + "routedFrom"] ?? null);
+  const agentRoute = useAgentRoute(agentId, hostId, dashboard);
+  const { provider, model, source } = mergeAgentRoute(
+    { provider: liveProvider, model: liveModel, source: liveSource },
+    agentRoute.data,
+  );
   const { cooldowns, now } = useRouterState(hostId, dashboard);
-  const providers = useCatalog(hostId).data?.providers ?? [];
+  const catalog = useCatalog(hostId);
+  const providers = Array.isArray(catalog.data?.providers) ? catalog.data.providers : [];
   const routed = Boolean(source);
   const currentKey = provider && model ? candidateKey(provider, model) : "";
   const currentCanonical = provider && model ? canonicalModelKey(providers, provider, model) : "";
@@ -133,7 +158,9 @@ function RouterPopover({ agentId, host, theme, layout, close, openScreen }: Plug
         )}
         {!!current && (
           <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
-            {!!provider && <ProviderIcon color={colors.foreground} provider={provider} size={17} />}
+            {!!provider && typeof ProviderIcon === "function" && (
+              <ProviderIcon color={colors.foreground} provider={provider} size={17} />
+            )}
             <Text style={{ flexShrink: 1, fontWeight: "600", fontSize: 14, color: colors.foreground }}>
               {routed && from ? `${from} → ${current}` : current}
             </Text>
@@ -180,18 +207,14 @@ function RouterPopover({ agentId, host, theme, layout, close, openScreen }: Plug
 export function RouterPill({ agentId, host, openPopover }: PluginComposerPillItemProps) {
   const { provider, model, source, isCurrentModelCooling, providers } = useRoutingInfo(agentId, host.id);
   const settings = useSettings(routerSettings);
-  const alwaysShow = settings.status === "ready" ? settings.values.alwaysShowActiveModel : true;
+  const alwaysShow = settings.status === "ready" ? (settings.values.alwaysShowActiveModel ?? true) : true;
   const { t } = useTranslation(messages);
   const pill = resolvePillPresentation({
     provider, model, source, isCurrentModelCooling, providers, alwaysShow,
     routedLabel: t("pill.routed"), coolingLabel: t("pill.modelCooling"), titleLabel: t("pill.title"),
   });
-  const providerIcon = useMemo(() => provider
-    ? ({ size, color }: PluginIconProps) => <ProviderIcon provider={provider} size={size} color={color} />
-    : "Cpu", [provider]);
   if (!pill.visible) return null;
-  const icon = pill.iconKind === "routed" ? "Shuffle" : pill.iconKind === "cooling" ? "Clock"
-    : pill.iconKind === "provider" ? providerIcon : "Cpu";
+  const icon = pill.iconKind === "routed" ? "Shuffle" : pill.iconKind === "cooling" ? "Clock" : "Cpu";
   return (
     <ComposerPill icon={icon} label={pill.label} title={pill.title} onPress={() => openPopover(RouterPopover)} />
   );

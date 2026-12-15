@@ -23,6 +23,16 @@ export const getCatalogRpc = defineRpc({
   }),
 });
 
+export const getAgentRouteRpc = defineRpc({
+  name: "router.get_agent_route",
+  input: z.object({ agentId: z.string().min(1) }),
+  output: z.object({
+    provider: z.string().nullable(),
+    model: z.string().nullable(),
+    routedFrom: z.string().nullable(),
+  }),
+});
+
 export const SuggestionPresetSchema = z.enum(["tier", "role"]);
 export type SuggestionPreset = z.infer<typeof SuggestionPresetSchema>;
 

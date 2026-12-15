@@ -1,10 +1,11 @@
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import {
-  changesSubscription, clearAllCooldownsRpc, clearCooldownRpc, getCatalogRpc, getStateRpc,
+  changesSubscription, clearAllCooldownsRpc, clearCooldownRpc, getAgentRouteRpc, getCatalogRpc, getStateRpc,
   setManualCooldownRpc, suggestTiersRpc, testRouteRpc,
 } from "./shared/rpc";
 import { routerSettings } from "./shared/settings";
 import { candidateKey } from "./shared/types";
+import { readAgentRoute } from "./server/agent-route";
 import { buildCatalog } from "./server/catalog";
 import { createCooldownStore } from "./server/cooldown-store";
 import { pruneHandoffs, redactSecrets } from "./server/handoff";
@@ -47,6 +48,10 @@ export default function contribute(server: PluginServerContext) {
       providers: await buildCatalog(paseo, healthProber, { forceRefresh: refresh }),
       fetchedAt: new Date().toISOString(),
     };
+  });
+  server.handle(getAgentRouteRpc, async ({ agentId }, { paseo }) => {
+    recovery.attachPaseo(paseo);
+    return readAgentRoute(paseo, agentId);
   });
   server.handle(suggestTiersRpc, async ({ refresh, preset }, { paseo }) => {
     recovery.attachPaseo(paseo);

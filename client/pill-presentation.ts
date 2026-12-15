@@ -15,42 +15,268 @@ type PillInput = ActiveModel & {
   titleLabel: string;
 };
 
-const uuid = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i;
-
-function readable(value: string) {
-  return uuid.test(value) ? "" : value.trim();
+export interface LiveAgentRoute {
+  provider: string | null | undefined;
+  model: string | null | undefined;
+  source: unknown;
 }
 
-// Share the same readable identity between the composer and its popover.
+export interface FallbackAgentRoute {
+  provider: string | null;
+  model: string | null;
+  routedFrom: string | null;
+}
+
+const UUID_RE = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i;
+const SUBPROVIDER_SLUG_RE = /^([a-z0-9][a-z0-9._-]*)\/(.+)$/i;
+const AGGREGATOR_PROVIDERS = new Set(["opencode", "openrouter", "litellm", "gateway", "proxy", "router"]);
+
+const PROVIDER_ALIASES: Readonly<Record<string, string>> = {
+  aistudio: "AI Studio",
+  "ai-studio": "AI Studio",
+  "google-ai-studio": "AI Studio",
+  "google-ai": "Google AI",
+  "google-vertex": "Vertex",
+  vertex: "Vertex",
+  "aws-bedrock": "Bedrock",
+  bedrock: "Bedrock",
+  "github-copilot": "Copilot",
+  copilot: "Copilot",
+  openai: "OpenAI",
+  anthropic: "Anthropic",
+  openrouter: "OpenRouter",
+  opencode: "OpenCode",
+  deepseek: "DeepSeek",
+  xai: "xAI",
+  lmstudio: "LM Studio",
+  "lm-studio": "LM Studio",
+  llamacpp: "llama.cpp",
+  "llama-cpp": "llama.cpp",
+  "llama.cpp": "llama.cpp",
+  vllm: "vLLM",
+  ollama: "Ollama",
+};
+
+const PROVIDER_WORDS: Readonly<Record<string, string>> = {
+  ai: "AI",
+  api: "API",
+  aws: "AWS",
+  deepseek: "DeepSeek",
+  gcp: "GCP",
+  gpt: "GPT",
+  lm: "LM",
+  llm: "LLM",
+  openai: "OpenAI",
+  opencode: "OpenCode",
+  openrouter: "OpenRouter",
+  vllm: "vLLM",
+  xai: "xAI",
+};
+
+const MODEL_WORDS: Readonly<Record<string, string>> = {
+  chatgpt: "ChatGPT",
+  deepseek: "DeepSeek",
+  glm: "GLM",
+  gpt: "GPT",
+  minimax: "MiniMax",
+  qwen: "Qwen",
+};
+
+function readable(value: string): string {
+  return UUID_RE.test(value) ? "" : value.trim();
+}
+
+function isAggregatorProvider(providerId: string, providerLabel: string): boolean {
+  const id = providerId.trim().toLowerCase();
+  const label = providerLabel.trim().toLowerCase();
+  if (!id) return true;
+  if (AGGREGATOR_PROVIDERS.has(id) || AGGREGATOR_PROVIDERS.has(label)) return true;
+  return id.startsWith("opencode") || id.startsWith("openrouter") || id.startsWith("litellm")
+    || id.endsWith("-proxy") || id.endsWith("-gateway") || id.endsWith("-router");
+}
+
+function stripTrailingParenthetical(value: string): string {
+  return value.replace(/\s*\([^()]*\)\s*$/, "").trim();
+}
+
+export function formatProviderLabel(raw: string): string {
+  const clean = readable(raw);
+  if (!clean) return "";
+  const base = stripTrailingParenthetical(clean) || clean;
+  if (/[A-Z]/.test(base) && /\s/.test(base)) return base;
+
+  const lower = base.toLowerCase();
+  if (PROVIDER_ALIASES[lower]) return PROVIDER_ALIASES[lower];
+
+  const stripped = lower
+    .replace(/2api$/i, "")
+    .replace(/[-_](?:plan|proxy)$/i, "")
+    .trim();
+  const normalized = stripped || lower;
+  if (PROVIDER_ALIASES[normalized]) return PROVIDER_ALIASES[normalized];
+
+  if (/[A-Z]/.test(base) && !/[-_]/.test(base)) return base;
+
+  return normalized
+    .split(/[-_]+/)
+    .filter(Boolean)
+    .map(word => PROVIDER_WORDS[word] ?? (word[0].toUpperCase() + word.slice(1)))
+    .join(" ");
+}
+
+function humanizeModelSlug(value: string): string {
+  if (!value || /\s/.test(value) || !/[-_]/.test(value)) return value;
+  const tokens = value.split(/[-_]+/).filter(Boolean).map(token => {
+    const lower = token.toLowerCase();
+    if (MODEL_WORDS[lower]) return MODEL_WORDS[lower];
+    if (/^o\d+$/.test(lower) || /^\d+(?:\.\d+)*$/.test(lower) || lower === "4o") return lower;
+    if (/^\d+(?:\.\d+)?[bm]$/.test(lower) || /^a\d+b$/.test(lower)) return lower.toUpperCase();
+    return token[0].toUpperCase() + token.slice(1);
+  });
+  return tokens.join(" ").replace(/\bGPT (?=\d)/g, "GPT-");
+}
+
+function normalizeModelText(value: string): string {
+  return value
+    .replace(/(\d)-([A-Z])/g, "$1 $2")
+    .replace(/([A-Za-z0-9])-(\d+(?:\.\d+)?[bB]\b)/g, "$1 $2")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+function shouldStripModelParenthetical(base: string, note: string, providerNames: readonly string[]): boolean {
+  const trimmedNote = note.trim().toLowerCase();
+  if (!trimmedNote) return true;
+  if (/[·,/:]|\s/.test(trimmedNote)) return true;
+  if (providerNames.some(name => {
+    const lower = name.trim().toLowerCase();
+    return Boolean(lower) && (trimmedNote === lower || trimmedNote.includes(lower) || lower.includes(trimmedNote));
+  })) {
+    return true;
+  }
+  return base.trim().split(/\s+/).length >= 2;
+}
+
+function stripRedundantProviderNote(value: string, providerNames: readonly string[]): string {
+  const match = /^(.+?)\s*\(([^()]+)\)\s*$/.exec(value);
+  if (!match) return value;
+  const note = match[2].trim().toLowerCase();
+  const duplicatesProvider = providerNames.some(name => {
+    const lower = name.trim().toLowerCase();
+    return Boolean(lower) && (note === lower || note.startsWith(lower + ",") || note.startsWith(lower + " "));
+  });
+  return duplicatesProvider ? match[1].trim() : value;
+}
+
+function compactModelLabel(value: string, providerNames: readonly string[]): string {
+  let text = value.trim();
+  const paren = /^(.+?)\s*\(([^()]+)\)\s*$/.exec(text);
+  if (paren && shouldStripModelParenthetical(paren[1], paren[2], providerNames)) {
+    text = paren[1].trim();
+  }
+  const paramTail = /^(.+?[A-Za-z].*?\b\d+(?:\.\d+)?[bB])(?:[\s_-]+.+)$/.exec(text);
+  if (paramTail) {
+    text = paramTail[1].trim();
+  }
+  return normalizeModelText(text);
+}
+
+function joinIdentity(providerName: string, modelName: string): string {
+  if (providerName && modelName && providerName.toLowerCase() !== modelName.toLowerCase()) {
+    return `${providerName} · ${modelName}`;
+  }
+  return modelName || providerName;
+}
+
+/** Merge live reactive agent store fields with the authoritative server RPC fallback. */
+export function mergeAgentRoute(live: LiveAgentRoute, fallback?: FallbackAgentRoute | null) {
+  const liveProvider = live.provider?.trim() || null;
+  const fallbackProvider = fallback?.provider?.trim() || null;
+  const sameProvider = !liveProvider || !fallbackProvider
+    || liveProvider.toLowerCase() === fallbackProvider.toLowerCase();
+  const provider = liveProvider || fallbackProvider;
+  const liveModel = live.model?.trim() || null;
+  const fallbackModel = sameProvider ? (fallback?.model?.trim() || null) : null;
+  const model = liveModel || fallbackModel;
+  const liveSource = typeof live.source === "string" && live.source.trim() ? live.source.trim() : null;
+  const fallbackSource = typeof fallback?.routedFrom === "string" && fallback.routedFrom.trim()
+    ? fallback.routedFrom.trim()
+    : null;
+  return { provider, model, source: liveSource || fallbackSource };
+}
+
+/** Share the same readable provider and model identity between the composer pill and its popover. */
 export function activeModelDisplay({ providers, provider, model }: ActiveModel) {
   const id = provider?.trim() ?? "";
   const raw = model?.trim() ?? "";
-  const { providerLabel, modelLabel } = resolveFriendlyDisplay(providers, id, raw);
-  const name = readable(providerLabel) || readable(id);
-  // A provider can return a qualified model ID even without a catalog entry.
-  let value = modelLabel.trim() || raw;
-  const prefixes = [id, name].filter(Boolean).map(prefix => prefix.toLowerCase());
+  const catalogProvider = providers.find(entry => entry.id.toLowerCase() === id.toLowerCase());
+  const catalogModel = catalogProvider?.models.find(
+    entry => entry.id.toLowerCase() === raw.toLowerCase()
+      || entry.aliases.some(alias => alias.toLowerCase() === raw.toLowerCase()),
+  );
+  const { providerLabel: resolvedProvider, modelLabel: resolvedModel } = resolveFriendlyDisplay(providers, id, raw);
+
+  const slash = isAggregatorProvider(id, resolvedProvider) ? SUBPROVIDER_SLUG_RE.exec(raw) : null;
+  const subProviderRaw = slash && readable(slash[1]) ? slash[1] : "";
+  const rawModelRemainder = slash && subProviderRaw ? slash[2] : raw;
+
+  const shortProvider = subProviderRaw
+    ? formatProviderLabel(subProviderRaw)
+    : catalogProvider
+      ? stripTrailingParenthetical(readable(resolvedProvider)) || formatProviderLabel(id)
+      : formatProviderLabel(id);
+
+  let value = (catalogModel?.label.trim() ? resolvedModel.trim() : rawModelRemainder) || raw;
+  const prefixes = [id, resolvedProvider, shortProvider, subProviderRaw]
+    .filter(Boolean)
+    .map(prefix => prefix.toLowerCase());
   for (let match; (match = /^(.+?)\s*(?:::|\/|·)\s*/.exec(value));) {
     if (!prefixes.includes(match[1].toLowerCase())) break;
     value = value.slice(match[0].length);
   }
-  const label = readable(value) || readable(raw) || name;
-  const combined = name && label.toLowerCase() !== name.toLowerCase() ? name + " · " + label : label;
-  return { label, combined };
+
+  const cleanValue = readable(value) || readable(rawModelRemainder) || readable(raw);
+  const fromCatalog = Boolean(catalogModel?.label.trim());
+  const providerNames = [shortProvider, subProviderRaw, id, resolvedProvider].filter(Boolean);
+  const readableModel = cleanValue
+    ? (fromCatalog ? cleanValue : humanizeModelSlug(cleanValue))
+    : "";
+  const fullModel = readableModel
+    ? normalizeModelText(stripRedundantProviderNote(readableModel, providerNames))
+    : "";
+  const shortModel = readableModel
+    ? compactModelLabel(readableModel, providerNames)
+    : "";
+
+  const label = joinIdentity(shortProvider, shortModel);
+  const combined = joinIdentity(shortProvider, fullModel || shortModel);
+  return { providerLabel: shortProvider, modelLabel: shortModel, label, combined };
 }
 
 export function resolvePillPresentation(input: PillInput) {
   const { source, isCurrentModelCooling, alwaysShow, routedLabel, coolingLabel, titleLabel } = input;
-  const { label: model, combined } = activeModelDisplay(input);
+  const { label: identity, combined } = activeModelDisplay(input);
   const title = combined || titleLabel;
   if (source) {
-    return { visible: true, iconKind: "routed", label: model ? routedLabel + " · " + model : routedLabel, title } as const;
+    return {
+      visible: true,
+      iconKind: "routed",
+      label: identity ? `${routedLabel} · ${identity}` : routedLabel,
+      title,
+    } as const;
   }
   if (isCurrentModelCooling) {
-    return { visible: true, iconKind: "cooling", label: model ? model + " · " + coolingLabel : coolingLabel, title } as const;
+    return {
+      visible: true,
+      iconKind: "cooling",
+      label: identity ? `${identity} · ${coolingLabel}` : coolingLabel,
+      title,
+    } as const;
   }
   return {
-    visible: alwaysShow && !!model, label: model, title,
-    iconKind: input.provider?.trim() ? "provider" : "default",
+    visible: alwaysShow && Boolean(identity),
+    label: identity,
+    title,
+    iconKind: "default",
   } as const;
 }

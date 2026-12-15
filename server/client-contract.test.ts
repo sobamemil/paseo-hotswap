@@ -128,3 +128,46 @@ test("active model display defaults on and exposes a localized setting", async (
     assert.ok(alwaysShowActiveModelHint.trim());
   }
 });
+
+test("RouterPill uses safe Lucide string icons on ComposerPill and resilient agent route fallback", async () => {
+  const ast = await screen("RouterPill");
+  const source = ast.getText();
+  assert.match(source, /\bgetAgentRouteRpc\b/);
+  assert.match(source, /agent\?\.metadata\?\.\[/);
+  assert.match(source, /alwaysShowActiveModel \?\? true/);
+
+  let foundRouterPill = false;
+  let foundComposerPill = false;
+  const allowedIcons = new Set(["Shuffle", "Clock", "Cpu"]);
+  const collectStrings = (node: ts.Node, out: Set<string>) => {
+    if (ts.isStringLiteral(node)) out.add(node.text);
+    ts.forEachChild(node, child => collectStrings(child, out));
+  };
+
+  function inspect(node: ts.Node) {
+    if (ts.isFunctionDeclaration(node) && node.name?.text === "RouterPill") {
+      foundRouterPill = true;
+      const bodyText = node.getText(ast);
+      assert.doesNotMatch(bodyText, /\bProviderIcon\b/);
+      assert.doesNotMatch(bodyText, /\bPluginIconProps\b/);
+      const iconDecl = node.body?.statements.find(
+        stmt => ts.isVariableStatement(stmt) && stmt.declarationList.declarations.some(d => d.name.getText(ast) === "icon"),
+      );
+      assert.ok(iconDecl, "RouterPill should define icon from pure Lucide names");
+      const iconLiterals = new Set<string>();
+      collectStrings(iconDecl, iconLiterals);
+      assert.ok(iconLiterals.size >= 3);
+      for (const value of iconLiterals) {
+        if (value === "routed" || value === "cooling") continue;
+        assert.ok(allowedIcons.has(value), `Unexpected ComposerPill icon literal: ${value}`);
+      }
+    }
+    if (ts.isJsxSelfClosingElement(node) && node.tagName.getText(ast) === "ComposerPill") {
+      foundComposerPill = true;
+    }
+    ts.forEachChild(node, inspect);
+  }
+  inspect(ast);
+  assert.ok(foundRouterPill);
+  assert.ok(foundComposerPill);
+});
