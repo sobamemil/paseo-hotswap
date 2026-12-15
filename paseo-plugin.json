@@ -4,8 +4,11 @@
   "description": "Automatically switches to your next backup model when the current one hits a limit or goes offline.",
   "icon": "assets/icon.png",
   "media": [
-    "assets/screenshot-status-en.png",
-    "assets/screenshot-settings-en.png"
+    "assets/promo/en/01-hero.png",
+    "assets/promo/en/02-live-pill.png",
+    "assets/promo/en/03-dashboard.png",
+    "assets/promo/en/04-settings.png",
+    "assets/promo/en/05-failback.png"
   ],
   "requirements": {
     "paseo": ">=0.20.3"
@@ -13,10 +16,13 @@
   "translations": {
     "ko": {
       "name": "HotSwap",
-      "description": "쓰던 모델이 막히거나 오류가 나면, 정해둔 다음 모델로 자동 전환해 작업을 이어 줍니다.",
+      "description": "쓰던 모델이 한도에 걸리거나 오류가 나면 정해둔 다음 모델로 자동 전환해 작업을 이어 줍니다.",
       "media": [
-        "assets/screenshot-status-ko.png",
-        "assets/screenshot-settings-ko.png"
+        "assets/promo/ko/01-hero.png",
+        "assets/promo/ko/02-live-pill.png",
+        "assets/promo/ko/03-dashboard.png",
+        "assets/promo/ko/04-settings.png",
+        "assets/promo/ko/05-failback.png"
       ]
     }
   }
