@@ -123,7 +123,8 @@ for (const prefix of ["agent executor error: generating and executing", "failed 
 for (const message of ["HTTP 402 usage balance exhausted", "402: billing denied", "balance exhausted", "usage balance exhausted"]) {
   test("spend cap: " + message, () => {
     assert.equal(failed(message)?.reason, "spend_cap");
-    const text = message.includes("402") ? "[System Error] " + message : message;
+    const text = message.startsWith("402:") ? "Error: 402: balance exhausted"
+      : message.startsWith("HTTP") ? "[System Error] " + message : message;
     assert.equal(completed({ type: "assistant_message", text })?.reason, "spend_cap");
   });
 }
@@ -148,7 +149,7 @@ test("402 needs status context or a billing stop notice", () => {
   }
   assert.equal(failed("denied", "402")?.reason, "spend_cap");
   assert.equal(completed({ type: "error", message: "HTTP/2 402" })?.reason, "spend_cap");
-  assert.equal(completed({ type: "assistant_message", text: "Error: 402 usage depleted" })?.reason, "spend_cap");
+  assert.equal(completed({ type: "error", message: "Error: 402 usage depleted" })?.reason, "spend_cap");
 });
 
 for (const text of ["Failed to compile src/index.ts(402): unexpected token", "request failed (402)"]) {
@@ -163,7 +164,7 @@ for (const text of ["HTTP 402 can occur when billing is disabled.", "402 files p
 }
 
 for (const [text, reason] of [
-  ["[System Error] HTTP/2 402", "spend_cap"], ["Error: 402: denied", "spend_cap"],
+  ["[System Error] HTTP/2 402 balance exhausted", "spend_cap"], ["Error: 402: payment required", "spend_cap"],
   ["unknown model key MODEL_PLACEHOLDER_M535: model not found", "provider_unreachable"],
 ] as const) {
   test("recognize standalone notice: " + text, () => {
@@ -220,3 +221,16 @@ test("a 1 MiB catalog diagnostic is processed in under 100 ms", () => {
   assert.equal(result, null);
   assert(elapsed < 100, "detector took " + elapsed.toFixed(2) + " ms");
 });
+
+for (const text of ["Error: 402: anything", "Error: the status code 402 is returned", "[System Error] HTTP/2 402",
+  "Error: 402 usage depleted", "Error: 402: denied", "[System Error] 402: billing denied"]) {
+  test("payment status is only trusted in error signals: " + text, () => {
+    const reply = { type: "assistant_message", text };
+    assert.equal(completed(reply), null);
+    assert.equal(completed({ type: "error", message: "other failure" }, reply), null);
+    assert.equal(failed(text)?.reason, "spend_cap");
+    assert.equal(completed({ type: "error", message: text })?.reason, "spend_cap");
+    assert.equal(detectLimitFailure({ outcome: { kind: "failed", error: { message: "failed" } },
+      turnItems: [reply] })?.reason, "spend_cap");
+  });
+}

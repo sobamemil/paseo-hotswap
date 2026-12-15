@@ -117,34 +117,35 @@ export function detectLimitFailure(params: {
 }): LimitDetection | null {
   const { outcome, turnItems, observedAt = new Date(), includeOverload = true } = params;
   if (outcome.kind === "canceled") return null;
-  const signals: string[] = [];
+  const errorSignals: string[] = [];
   const addCode = (code?: string) => {
-    if (code) signals.push(code === "402" ? "HTTP 402" : boundedSignal(code));
+    if (code) errorSignals.push(code === "402" ? "HTTP 402" : boundedSignal(code));
   };
   if (outcome.kind === "failed") {
     addCode(outcome.error.code);
-    signals.push(boundedSignal(outcome.error.message));
+    errorSignals.push(boundedSignal(outcome.error.message));
   }
   const items = turnItems.filter(isItem);
   for (const item of items) {
     if (item.type !== "error" && !(item.type === "notification" && item.level !== "info")) continue;
     if (typeof item.code === "string") addCode(item.code);
-    if (typeof item.message === "string") signals.push(boundedSignal(item.message));
-    else if (typeof item.text === "string") signals.push(boundedSignal(item.text));
+    if (typeof item.message === "string") errorSignals.push(boundedSignal(item.message));
+    else if (typeof item.text === "string") errorSignals.push(boundedSignal(item.text));
   }
+  let notice: string | undefined;
   const closing = items.at(-1);
   if (closing?.type === "assistant_message" && typeof closing.text === "string") {
     const text = boundedSignal(closing.text);
-    if (outcome.kind === "failed" || (!items.some(item => item.type === "tool_call") && isStopNotice(text))) {
-      signals.push(text);
-    }
+    if (outcome.kind === "failed") errorSignals.push(text);
+    else if (!items.some(item => item.type === "tool_call") && isStopNotice(text)) notice = text;
   }
-  const raw = signals.join("\n");
+  // Completed notices can supply explicit failure phrases, but never a payment status.
+  const raw = (notice ? [...errorSignals, notice] : errorSignals).join("\n");
   const normalized = raw.replace(/[_-]+/g, " ").replace(/[^\S\n]+/g, " ");
   if (contextError.test(normalized)) return null;
   for (const [reason, pattern] of patterns) {
     if (reason === "provider_overload" && !includeOverload) continue;
-    if (pattern.test(normalized) || (reason === "spend_cap" && signals.some(signal => paymentStatus.test(signal)))) {
+    if (pattern.test(normalized) || (reason === "spend_cap" && errorSignals.some(signal => paymentStatus.test(signal)))) {
       // Store a bounded category only, never raw prompts or provider diagnostics.
       return { reason, resetAt: parseResetTimestamp(raw, observedAt), detail: reason.replaceAll("_", " ") };
     }
