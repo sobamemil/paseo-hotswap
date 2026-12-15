@@ -124,7 +124,7 @@ export function registerHooks(
     const usageDeadline = resolveUsageDeadline(model, catalog);
     const decision = await evaluateRoute({
       request: { provider, model, cwd, modeId: config.modeId, thinkingOptionId: config.thinkingOptionId },
-      settings, store, healthProber, usageReader, catalog, paseo, cwd, usageDeadline,
+      settings, store, healthProber, usageReader, catalog, paseo, cwd, usageDeadline, applyPreflightRefusal: true,
     });
     return { decision, fromKey: candidateKey(provider, model),
       originalTier: findTierForRequest(settings.tiers, provider, model, catalog) };

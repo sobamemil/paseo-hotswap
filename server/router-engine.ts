@@ -177,6 +177,7 @@ async function assess(
 
 export async function evaluateRoute(input: RouteContext & {
   request: RouteRequest;
+  applyPreflightRefusal?: boolean;
   visitedKeys?: ReadonlySet<string> | readonly string[];
   visitedTierIds?: ReadonlySet<string>;
 }): Promise<RouteDecision> {
@@ -211,7 +212,7 @@ export async function evaluateRoute(input: RouteContext & {
           cooldownExpiresAt: null, remainingPct: null });
         continue;
       }
-      const verifyBackup = candidate !== preferred && tier.onAllExhausted === "refuse";
+      const verifyBackup = input.applyPreflightRefusal && candidate !== preferred && tier.onAllExhausted === "refuse";
       const health = await assess(ctx, candidate, verifyBackup ? "refuse" : undefined);
       checked.push(health);
       if (health.status !== "healthy") continue;
@@ -231,7 +232,7 @@ export async function evaluateRoute(input: RouteContext & {
     const fallbackId: string = tier.fallbackTierId;
     tier = settings.tiers.find(t => t.id === fallbackId);
   }
-  return { action: "exhausted", tier: tier?.onAllExhausted === "refuse" ? tier : initial,
+  return { action: "exhausted", tier: input.applyPreflightRefusal && tier?.onAllExhausted === "refuse" ? tier : initial,
     target: null, reason: "No healthy candidates available", checked };
 }
 

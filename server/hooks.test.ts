@@ -1878,3 +1878,24 @@ for (const scenario of ["delayed first timer", "late decision before timer callb
     assert.deepEqual(store.listHistory(), []);
   });
 }
+
+test("midflight probes an unverified backup even when preflight would refuse", async t => {
+  const { settings, services, turn, store, agent, created } = await fixture(t);
+  settings.tiers[0].onAllExhausted = "refuse";
+  services.usageReader.assess = async () => ({
+    exhausted: false, remainingPct: null, resetsAt: null, detail: "Usage unknown", unverified: true,
+  });
+  const probed: string[] = [];
+  services.recoveryProber = {
+    invalidate() {}, clearAll() {},
+    async probe({ provider, model }) {
+      probed.push(provider + "/" + model);
+      return { kind: "healthy", detail: "Live probe succeeded" };
+    },
+  };
+  await turn();
+  await eventually(() => store.hasHandledTurn(JSON.stringify([agent.id, "t1"])));
+  assert.deepEqual(probed, ["beta/m2"]);
+  assert.deepEqual(created.map(item => item.config.provider), ["beta/m2"]);
+  assert.equal(store.listHistory().some(row => row.kind === "midflight_exhausted"), false);
+});
