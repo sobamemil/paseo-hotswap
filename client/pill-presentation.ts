@@ -133,7 +133,9 @@ function humanizeModelSlug(value: string): string {
     if (/^\d+(?:\.\d+)?[bm]$/.test(lower) || /^a\d+b$/.test(lower)) return lower.toUpperCase();
     return token[0].toUpperCase() + token.slice(1);
   });
-  return tokens.join(" ").replace(/\bGPT (?=\d)/g, "GPT-");
+  return tokens.join(" ")
+    .replace(/\bGPT (?=\d)/g, "GPT-")
+    .replace(/^(Claude (?:Opus|Sonnet|Haiku) \d+) (\d{1,2})\b/i, "$1.$2");
 }
 
 function normalizeModelText(value: string): string {
@@ -253,30 +255,54 @@ export function activeModelDisplay({ providers, provider, model }: ActiveModel) 
   return { providerLabel: shortProvider, modelLabel: shortModel, label, combined };
 }
 
+const PILL_LIMIT = 17;
+const PILL_PROVIDERS = new Map([
+  ["antigravity", "AG"], ["ai studio", "AIS"], ["google ai", "G-AI"], ["google ai plan", "G-AI"],
+  ["opencode", "OC"], ["openrouter", "OR"], ["lm studio", "LMS"], ["anthropic", "Claude"], ["openai", "OAI"],
+]);
+
+// Prefer whole words and avoid splitting a Unicode character in a long, unbroken name.
+function fitPillText(text: string, limit: number): string {
+  const chars = Array.from(text);
+  if (chars.length <= limit) return text;
+  const prefix = chars.slice(0, limit).join("");
+  return chars[limit] === " " ? prefix : prefix.replace(/\s+\S*$/, "");
+}
+
+/** Shorten only the outside label. The tooltip and popover retain the full identity. */
+export function compactPillLabel(providerLabel: string, modelLabel: string): string {
+  let provider = PILL_PROVIDERS.get(providerLabel.toLowerCase()) ?? providerLabel;
+  let model = modelLabel
+    .replace(/[\s_-]+(?:nokeepai|unbound)(?:[\s_-].*)?$/i, "")
+    .replace(/(?:[\s_-]+(?:persistent|ultra|preview|latest|free|a\d+b|\d{8}))+$/i, "")
+    .trim();
+  if (!provider) return fitPillText(model, PILL_LIMIT);
+  if (!model || providerLabel.toLowerCase() === model.toLowerCase()) return fitPillText(provider, PILL_LIMIT);
+
+  model = model
+    .replace(/^Gemini[\s_-]+(\d+(?:\.\d+)*)[\s_-]+/i, "G$1 ")
+    .replace(/^(G[\d.]+ )Hydrogen\b/i, "$1Hydro")
+    .replace(/^GPT-(\d+(?:\.\d+)*[a-z]?)\s+(?=\S)/i, "$1 ");
+  if (model.toLowerCase().startsWith(provider.toLowerCase() + " ")) return fitPillText(model, PILL_LIMIT);
+
+  if (Array.from(joinIdentity(provider, model)).length > PILL_LIMIT && Array.from(provider).length > 6) {
+    const words = provider.split(/[\s_-]+/);
+    provider = words.length > 1 ? words.map(word => Array.from(word)[0]).join("") : provider;
+    provider = fitPillText(provider, 6);
+  }
+  return joinIdentity(provider, fitPillText(model, PILL_LIMIT - Array.from(provider).length - 3));
+}
+
 export function resolvePillPresentation(input: PillInput) {
   const { source, isCurrentModelCooling, alwaysShow, routedLabel, coolingLabel, titleLabel } = input;
-  const { label: identity, combined } = activeModelDisplay(input);
-  const title = combined || titleLabel;
-  if (source) {
-    return {
-      visible: true,
-      iconKind: "routed",
-      label: identity ? `${routedLabel} · ${identity}` : routedLabel,
-      title,
-    } as const;
-  }
-  if (isCurrentModelCooling) {
-    return {
-      visible: true,
-      iconKind: "cooling",
-      label: identity ? `${identity} · ${coolingLabel}` : coolingLabel,
-      title,
-    } as const;
-  }
+  const { providerLabel, modelLabel, combined } = activeModelDisplay(input);
+  const compact = compactPillLabel(providerLabel, modelLabel);
+  const iconKind = source ? "routed" : isCurrentModelCooling ? "cooling" : "default";
+  const status = source ? routedLabel : isCurrentModelCooling ? coolingLabel : "";
   return {
-    visible: alwaysShow && Boolean(identity),
-    label: identity,
-    title,
-    iconKind: "default",
+    visible: iconKind !== "default" || (alwaysShow && Boolean(compact)),
+    iconKind,
+    label: compact || status,
+    title: joinIdentity(status, combined) || titleLabel,
   } as const;
 }
