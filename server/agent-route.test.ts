@@ -4,10 +4,10 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { type TestContext } from "node:test";
 import type { PaseoAgent, PaseoAgentHandle, PaseoApi } from "@getpaseo/client";
-import type { PluginServerContext } from "@getpaseo/plugin/server";
+import type { PluginHookContext, PluginHookPayload, PluginHookResult, PluginServerContext } from "@getpaseo/plugin/server";
 import contribute from "../index.server";
 import { METADATA_NS } from "../shared/constants";
-import { getAgentRouteRpc, setManualCooldownRpc, testRouteRpc } from "../shared/rpc";
+import { clearAllCooldownsRpc, getAgentRouteRpc, setManualCooldownRpc, testRouteRpc } from "../shared/rpc";
 import { RouterSettingsSchema } from "../shared/settings";
 import { readAgentRoute } from "./agent-route";
 
@@ -154,13 +154,18 @@ async function rpcFixture(t: TestContext, values = RouterSettingsSchema.parse({}
 
   type RpcHandler = (input: unknown, ctx: { paseo: PaseoApi }) => Promise<unknown>;
   const handlers = new Map<unknown, RpcHandler>();
+  type Before = "agent.create.before";
+  let before: ((input: PluginHookPayload<Before>, ctx: PluginHookContext) => Promise<PluginHookResult<Before>>) | undefined;
   const server = mock<PluginServerContext>({
     registerSettings: () => mock<ReturnType<PluginServerContext["registerSettings"]>>({
       read: async () => ({ status: "ready", values, revision: "1" }) as never,
       subscribe: () => async () => {},
     }),
     notifications: mock<PluginServerContext["notifications"]>({}),
-    addHook: () => () => {},
+    addHook(name, handler) {
+      if (name === "agent.create.before") before = handler as typeof before;
+      return () => {};
+    },
     handle: ((contract: unknown, handler: RpcHandler) => {
       handlers.set(contract, handler);
     }) as unknown as PluginServerContext["handle"],
@@ -171,11 +176,11 @@ async function rpcFixture(t: TestContext, values = RouterSettingsSchema.parse({}
     await cleanup();
   });
 
-  return handlers;
+  return { handlers, before };
 }
 
 test("index.server registers getAgentRouteRpc and serves live agent routes", async t => {
-  const handlers = await rpcFixture(t);
+  const { handlers } = await rpcFixture(t);
   const handler = handlers.get(getAgentRouteRpc);
   assert.ok(handler, "getAgentRouteRpc should be registered on server");
 
@@ -202,7 +207,7 @@ test("index.server registers getAgentRouteRpc and serves live agent routes", asy
 
 test("testRouteRpc respects preflight refusal for an unverified backup", async t => {
   const request = { provider: "one", model: "primary" };
-  const handlers = await rpcFixture(t, RouterSettingsSchema.parse({
+  const { handlers } = await rpcFixture(t, RouterSettingsSchema.parse({
     tiers: [{ id: "demo", name: "Demo", onAllExhausted: "refuse", candidates: [
       { id: "a", ...request }, { id: "b", provider: "two", model: "backup" },
     ] }],
@@ -221,3 +226,49 @@ test("testRouteRpc respects preflight refusal for an unverified backup", async t
   assert.equal(result.action, "exhausted");
   assert.deepEqual(result.checked.map(row => row.status), ["cooldown", "provider_unavailable"]);
 });
+
+for (const policy of ["refuse", "keep_original", "fallback_tier"] as const) {
+  test("testRouteRpc matches creation with 1700ms usage under " + policy, async t => {
+    const request = { provider: "one", model: "primary" };
+    const origin = { id: "a", ...request };
+    const backup = { id: "b", provider: "two", model: "backup" };
+    const fallback = policy === "fallback_tier";
+    const { handlers, before } = await rpcFixture(t, RouterSettingsSchema.parse({
+      tiers: [{ id: "demo", name: "Demo", onAllExhausted: policy,
+        candidates: fallback ? [origin] : [origin, backup], fallbackTierId: fallback ? "next" : null },
+        ...(fallback ? [{ id: "next", name: "Next", candidates: [backup] }] : [])],
+    }));
+    const remainingPct = policy === "refuse" ? 80 : 0;
+    const paseo = mock<PaseoApi>({
+      providers: mock<PaseoApi["providers"]>({
+        snapshot: async () => ({ entries: ["one", "two"].map(provider => ({ provider, status: "ready" })) }) as never,
+        listUsage: async () => {
+          await new Promise(resolve => setTimeout(resolve, 1700));
+          return { providers: [{ providerId: "two", status: "available", windows: [{ id: "weekly", remainingPct }] }] } as never;
+        },
+      }),
+    });
+    const preview = handlers.get(testRouteRpc);
+    const cool = handlers.get(setManualCooldownRpc);
+    const clear = handlers.get(clearAllCooldownsRpc);
+    assert(preview && cool && clear && before);
+    await cool(setManualCooldownRpc.input.parse({ ...request, durationMinutes: 5 }), { paseo });
+    t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: Date.now() });
+    const simulated = preview(request, { paseo });
+    const actual = before({ request: { config: { ...request, cwd: "." }, workspaceId: null } },
+      { paseo, signal: new AbortController().signal });
+    for (const step of [0, 1200, 300, 200]) {
+      t.mock.timers.tick(step);
+      await new Promise<void>(resolve => setImmediate(resolve));
+    }
+    const result = testRouteRpc.output.parse(await simulated);
+    const selected = (await actual)?.config ?? request;
+    t.mock.timers.reset();
+    await clear({}, { paseo });
+    assert.equal(selected.provider, remainingPct ? "two" : "one");
+    assert.equal(result.selectedProvider, selected.provider);
+    assert.equal(result.selectedModel, selected.model);
+    assert.equal(result.action, remainingPct ? "reroute" : "exhausted");
+    assert.equal(result.checked.at(-1)?.remainingPct, remainingPct);
+  });
+}

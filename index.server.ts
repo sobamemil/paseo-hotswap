@@ -10,10 +10,10 @@ import { buildCatalog } from "./server/catalog";
 import { createCooldownStore } from "./server/cooldown-store";
 import { pruneHandoffs, redactSecrets } from "./server/handoff";
 import { createHealthProber } from "./server/health-probe";
-import { createPreflightWarmer, registerHooks } from "./server/hooks";
+import { createPreflightWarmer, decidePreflight, registerHooks } from "./server/hooks";
 import { createRecoveryProber } from "./server/recovery-probe";
 import { createRecoveryScheduler } from "./server/recovery-scheduler";
-import { evaluateAllTiersHealth, evaluateRoute } from "./server/router-engine";
+import { evaluateAllTiersHealth, type RouteDecision } from "./server/router-engine";
 import { suggestStarterTiers } from "./server/tier-suggester";
 import { createUsageReader } from "./server/usage-reader";
 
@@ -112,9 +112,10 @@ export default function contribute(server: PluginServerContext) {
   server.handle(testRouteRpc, async (request, { paseo }) => {
     warm(paseo);
     recovery.attachPaseo(paseo);
-    const settings = await getSettings();
-    const catalog = await buildCatalog(paseo, healthProber);
-    const decision = await evaluateRoute({ ...services, settings, paseo, catalog, request, applyPreflightRefusal: true });
+    const result = await decidePreflight(hookServices, paseo, request);
+    const decision: RouteDecision = result?.decision ?? {
+      action: "keep", tier: null, target: null, reason: "Preflight skipped or timed out", checked: [],
+    };
     const selected = decision.target ?? request;
     return {
       action: decision.action, tierId: decision.tier?.id ?? null, tierName: decision.tier?.name ?? null,
