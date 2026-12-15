@@ -2,12 +2,13 @@ import assert from "node:assert/strict";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import test from "node:test";
+import test, { type TestContext } from "node:test";
 import type { PaseoAgent, PaseoAgentHandle, PaseoApi } from "@getpaseo/client";
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import contribute from "../index.server";
 import { METADATA_NS } from "../shared/constants";
-import { getAgentRouteRpc } from "../shared/rpc";
+import { getAgentRouteRpc, setManualCooldownRpc, testRouteRpc } from "../shared/rpc";
+import { RouterSettingsSchema } from "../shared/settings";
 import { readAgentRoute } from "./agent-route";
 
 function mock<T>(value: Partial<T>): T {
@@ -141,7 +142,7 @@ test("readAgentRoute never throws on missing, archived, or rejected agent refres
   });
 });
 
-test("index.server registers getAgentRouteRpc and serves live agent routes", async t => {
+async function rpcFixture(t: TestContext, values = RouterSettingsSchema.parse({})) {
   const prevHome = process.env.PASEO_HOME;
   const home = await mkdtemp(join(tmpdir(), "hotswap-rpc-test-"));
   process.env.PASEO_HOME = home;
@@ -155,7 +156,7 @@ test("index.server registers getAgentRouteRpc and serves live agent routes", asy
   const handlers = new Map<unknown, RpcHandler>();
   const server = mock<PluginServerContext>({
     registerSettings: () => mock<ReturnType<PluginServerContext["registerSettings"]>>({
-      read: async () => ({ status: "ready", values: {}, revision: "1" }) as never,
+      read: async () => ({ status: "ready", values, revision: "1" }) as never,
       subscribe: () => async () => {},
     }),
     notifications: mock<PluginServerContext["notifications"]>({}),
@@ -170,6 +171,11 @@ test("index.server registers getAgentRouteRpc and serves live agent routes", asy
     await cleanup();
   });
 
+  return handlers;
+}
+
+test("index.server registers getAgentRouteRpc and serves live agent routes", async t => {
+  const handlers = await rpcFixture(t);
   const handler = handlers.get(getAgentRouteRpc);
   assert.ok(handler, "getAgentRouteRpc should be registered on server");
 
@@ -192,4 +198,26 @@ test("index.server registers getAgentRouteRpc and serves live agent routes", asy
     status: "initializing",
     routedFrom: "opencode::provider-plan/gemini-4-neon",
   });
+});
+
+test("testRouteRpc respects preflight refusal for an unverified backup", async t => {
+  const request = { provider: "one", model: "primary" };
+  const handlers = await rpcFixture(t, RouterSettingsSchema.parse({
+    tiers: [{ id: "demo", name: "Demo", onAllExhausted: "refuse", candidates: [
+      { id: "a", ...request }, { id: "b", provider: "two", model: "backup" },
+    ] }],
+  }));
+  const paseo = mock<PaseoApi>({
+    providers: mock<PaseoApi["providers"]>({
+      snapshot: async () => ({ entries: ["one", "two"].map(provider => ({ provider, status: "ready" })) }) as never,
+      listUsage: async () => ({ providers: [] }) as never,
+    }),
+  });
+  const setCooldown = handlers.get(setManualCooldownRpc);
+  const preview = handlers.get(testRouteRpc);
+  assert(setCooldown && preview);
+  await setCooldown(setManualCooldownRpc.input.parse({ ...request, durationMinutes: 5 }), { paseo });
+  const result = testRouteRpc.output.parse(await preview(request, { paseo }));
+  assert.equal(result.action, "exhausted");
+  assert.deepEqual(result.checked.map(row => row.status), ["cooldown", "provider_unavailable"]);
 });

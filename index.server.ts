@@ -114,7 +114,7 @@ export default function contribute(server: PluginServerContext) {
     recovery.attachPaseo(paseo);
     const settings = await getSettings();
     const catalog = await buildCatalog(paseo, healthProber);
-    const decision = await evaluateRoute({ ...services, settings, paseo, catalog, request });
+    const decision = await evaluateRoute({ ...services, settings, paseo, catalog, request, applyPreflightRefusal: true });
     const selected = decision.target ?? request;
     return {
       action: decision.action, tierId: decision.tier?.id ?? null, tierName: decision.tier?.name ?? null,
