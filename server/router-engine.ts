@@ -30,6 +30,8 @@ export interface RouteContext {
   healthProber: Pick<HealthProber, "check">;
   paseo: PaseoApi;
   forceRefresh?: boolean;
+  /** Absolute deadline shared by all usage reads during an extended preflight. */
+  usageDeadline?: number;
   cwd?: string;
 }
 type Catalog = readonly CatalogProvider[];
@@ -40,6 +42,18 @@ function modelInfo(catalog: Catalog, provider: string, name: string) {
   return models?.find(m => lower(m.id) === lower(name))
     ?? models?.find(m => m.aliases.some(alias => lower(alias) === lower(name)));
 }
+
+export function findModelCooldown(
+  store: RouteContext["store"], provider: string, model: string, catalog: Catalog = [],
+) {
+  const info = modelInfo(catalog, provider, model);
+  for (const name of new Set([model, ...(info ? [info.id, ...info.aliases] : [])])) {
+    const cooldown = store.isCoolingDown(provider, name);
+    if (cooldown) return cooldown;
+  }
+  return null;
+}
+
 function keyFor(catalog: Catalog, provider: string, name: string) {
   return candidateKey(lower(provider), lower(modelInfo(catalog, provider, name)?.id ?? name));
 }
@@ -120,26 +134,28 @@ export function resolveTargetThinking(
 }
 
 export async function assessCandidateHealth(ctx: RouteContext, candidate: RouteCandidate): Promise<CandidateHealth & { unverified?: boolean }> {
-  return assess(ctx, candidate, true);
+  return assess(ctx, candidate, "recovery");
 }
 
-async function assess(ctx: RouteContext, candidate: RouteCandidate, requireHealthy = false): Promise<CandidateHealth & { unverified?: boolean }> {
+async function assess(
+  ctx: RouteContext, candidate: RouteCandidate, verification?: "recovery" | "refuse",
+): Promise<CandidateHealth & { unverified?: boolean }> {
   const { provider, model } = candidate;
   const { settings, catalog, store, paseo, usageReader, healthProber, cwd, forceRefresh } = ctx;
   const base = { key: candidateKey(provider, model), provider, model, cooldownExpiresAt: null, remainingPct: null };
   if (!candidate.enabled) return { ...base, status: "disabled", detail: "Disabled" };
-  const info = modelInfo(catalog, provider, model);
-  for (const name of new Set([model, ...(info ? [info.id, ...info.aliases] : [])])) {
-    const cooldown = store.isCoolingDown(provider, name);
-    if (cooldown) return { ...base, status: "cooldown", detail: cooldown.detail || cooldown.reason,
-      cooldownExpiresAt: cooldown.expiresAt };
-  }
+  const cooldown = findModelCooldown(store, provider, model, catalog);
+  if (cooldown) return { ...base, status: "cooldown", detail: cooldown.detail || cooldown.reason,
+    cooldownExpiresAt: cooldown.expiresAt };
   if (providerInfo(catalog, provider)?.status === "unavailable") {
     return { ...base, status: "provider_unavailable", detail: "Provider unavailable" };
   }
+  const info = modelInfo(catalog, provider, model);
   const [usage, probe] = await Promise.all([
     settings.usePaseoUsageApi
-      ? usageReader.assess(paseo, provider, info?.id ?? model, settings.minRemainingPct, { forceRefresh }).catch(() => null)
+      ? usageReader.assess(paseo, provider, info?.id ?? model, settings.minRemainingPct, {
+        forceRefresh, timeoutMs: ctx.usageDeadline === undefined ? undefined : Math.max(0, ctx.usageDeadline - Date.now()),
+      }).catch(() => null)
       : null,
     healthProber.check(paseo, provider, info?.id ?? model, {
       cwd, forceRefresh, useLocalProbes: settings.useLocalHealthProbes, healthCheckUrl: candidate.healthCheckUrl,
@@ -149,9 +165,10 @@ async function assess(ctx: RouteContext, candidate: RouteCandidate, requireHealt
   const usageWindows = usage?.usageWindows;
   if (usage?.exhausted) return { ...base, status: "usage_exhausted", detail: usage.detail, remainingPct,
     ...(usageWindows ? { usageWindows } : {}), cooldownExpiresAt: usage.resetsAt };
-  // A passive preflight may fail open. Automatic recovery needs a positive health signal.
-  if (requireHealthy && (!probe?.healthy || probe.detail === "Availability unknown" ||
-    (settings.usePaseoUsageApi && (!usage || usage.unverified)))) {
+  // A successful usage request can still have no matching window for the backup.
+  const unknownUsage = settings.usePaseoUsageApi &&
+    (!usage || usage.unverified || (verification === "refuse" && remainingPct === null));
+  if (verification && (!probe?.healthy || probe.detail === "Availability unknown" || unknownUsage)) {
     return { ...base, status: "provider_unavailable", detail: "Health unknown", unverified: true, remainingPct };
   }
   return { ...base, status: probe?.status ?? "healthy", detail: probe?.detail ?? "Health unknown", remainingPct,
@@ -194,7 +211,8 @@ export async function evaluateRoute(input: RouteContext & {
           cooldownExpiresAt: null, remainingPct: null });
         continue;
       }
-      const health = await assess(ctx, candidate);
+      const verifyBackup = candidate !== preferred && tier.onAllExhausted === "refuse";
+      const health = await assess(ctx, candidate, verifyBackup ? "refuse" : undefined);
       checked.push(health);
       if (health.status !== "healthy") continue;
       if (candidate === preferred) {

@@ -17,6 +17,7 @@ import type { CatalogProvider } from "../shared/types";
 import { buildCatalog } from "./catalog";
 import { createCooldownStore } from "./cooldown-store";
 import { appendNotice, INLINE_CONTEXT_BUDGET, NS, pruneHandoffs, redactSecrets, writeFailbackContextFile } from "./handoff";
+import { createUsageReader } from "./usage-reader";
 import { registerHooks, type HookServices } from "./hooks";
 
 // Only expose the SDK surfaces used by the hooks. Unexpected API calls fail the test.
@@ -106,7 +107,8 @@ async function fixture(t: TestContext, options: { failFirstCreate?: boolean; rec
     assert.equal(handlers.size, 0);
     await rm(dir, { recursive: true, force: true });
   });
-  const context = { paseo, signal: new AbortController().signal };
+  const controller = new AbortController();
+  const context = { paseo, signal: controller.signal };
   function invoke<K extends keyof PluginHooks>(name: K, event: PluginHookPayload<K>) {
     const fn = handlers.get(name) as (e: PluginHookPayload<K>, ctx: PluginHookContext) => Promise<PluginHookResult<K>>;
     return fn(event, context);
@@ -116,7 +118,7 @@ async function fixture(t: TestContext, options: { failFirstCreate?: boolean; rec
   const cool = () => store.setCooldown({
     provider: "alpha", model: "m1", reason: "manual", detail: "test", expiresAt: new Date(Date.now() + 60_000),
   });
-  return { store, services, handlers, settings, agent, snapshot, created, notices, invoke, turn, cool, dir, paseo, entries };
+  return { controller, store, services, handlers, settings, agent, snapshot, created, notices, invoke, turn, cool, dir, paseo, entries };
 }
 
 test("catalog merges live and configured models without leaking provider configuration", async t => {
@@ -1728,5 +1730,88 @@ for (const scenario of ["cooldown", "usage", "unknown", "fallback"]) {
       return true;
     });
     await eventually(() => store.listHistory().some(row => row.kind === "preflight_refused"));
+  });
+}
+
+const flushPreflight = () => new Promise<void>(resolve => setImmediate(resolve));
+
+for (const scenario of ["exhausted", "healthy", "alias", "abort", "timeout", "unavailable", "missing"]) {
+  test("real usage preflight: " + scenario, async t => {
+    const { settings, services, paseo, invoke, cool, dir, store, controller } = await fixture(t);
+    settings.tiers[0].onAllExhausted = "refuse";
+    await cool();
+    const providers = await services.healthProber.getCatalogProviders(paseo);
+    providers[0].models[0].aliases = ["short"];
+    Object.assign(services.usageReader, createUsageReader());
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    // Isolate alias resolution from the reader timeout by delaying only the health probe.
+    if (scenario === "alias") services.healthProber.check = async () => {
+      await gate;
+      return { healthy: true, status: "healthy", detail: "Available" };
+    };
+    const listUsage = t.mock.fn(async () => {
+      if (scenario !== "alias") await gate;
+      return { providers: scenario === "missing" ? [] : [{
+        providerId: "beta", status: scenario === "unavailable" ? "error" : "available",
+        windows: [{ id: "weekly", remainingPct: scenario === "exhausted" ? 0 : 80 }],
+      }] };
+    });
+    Object.assign(paseo, { providers: { listUsage } });
+    t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: Date.now() });
+    const timers = t.mock.method(globalThis, "setTimeout");
+    const cleared = t.mock.method(globalThis, "clearTimeout");
+    const model = scenario === "alias" ? "short" : "m1";
+    const pending = invoke("agent.create.before", {
+      request: { workspaceId: null, config: { provider: "alpha", model, cwd: dir } },
+    }).then(value => ({ value, error: undefined }), (error: Error) => ({ value: undefined, error }));
+    let settled = false;
+    void pending.then(() => { settled = true; });
+    await flushPreflight();
+    assert.equal(listUsage.mock.callCount(), 1);
+    if (scenario !== "unavailable" && scenario !== "missing") {
+      for (const step of [1200, 300, 200]) {
+        t.mock.timers.tick(step);
+        await flushPreflight();
+        assert.equal(settled, false, "must wait for the real usage result");
+      }
+      if (scenario === "abort") controller.abort();
+      if (scenario === "healthy" || scenario === "alias" || scenario === "timeout") {
+        t.mock.timers.tick(3800);
+        await flushPreflight();
+        assert.equal(settled, false, "still pending at 5500ms");
+      }
+      if (scenario === "timeout") {
+        t.mock.timers.tick(499);
+        await flushPreflight();
+        assert.equal(settled, true, "reader must time out before the hook cap");
+      }
+    }
+    release();
+    await flushPreflight();
+    assert.equal(settled, true);
+    const { value, error } = await pending;
+    // Drain queued event writes before checking history.
+    await store.pruneExpired();
+    if (scenario === "healthy" || scenario === "alias" || scenario === "abort") {
+      const extension = timers.mock.calls.find(call => call.arguments[1] === 4500);
+      assert(extension && cleared.mock.calls.some(call => call.arguments[0] === extension.result),
+        "extended hook timer must be cleared");
+    }
+    timers.mock.restore();
+    cleared.mock.restore();
+    t.mock.timers.reset();
+    if (scenario === "abort") {
+      assert.equal(error, undefined);
+      assert.equal(value, undefined);
+      assert.equal(store.listHistory().length, 0);
+    } else if (scenario === "healthy" || scenario === "alias") {
+      assert.equal(error, undefined);
+      assert.equal(value?.config.provider, "beta");
+      assert.deepEqual(store.listHistory().map(row => row.kind), ["preflight_reroute"]);
+    } else {
+      assert.match(error?.message ?? "", /No model available in Demo/);
+      assert.deepEqual(store.listHistory().map(row => row.kind), ["preflight_refused"]);
+    }
   });
 }

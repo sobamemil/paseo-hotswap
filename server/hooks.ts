@@ -2,7 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import type { PaseoApi } from "@getpaseo/client";
 import type { PluginHookEvents, PluginHookRequests, PluginServerContext } from "@getpaseo/plugin/server";
 import type { RouterSettings } from "../shared/settings";
-import { candidateKey, type CandidateHealth } from "../shared/types";
+import { candidateKey, type CandidateHealth, type CatalogProvider } from "../shared/types";
 import { buildCatalog } from "./catalog";
 import {
   appendNotice, executeMidflightHandoff, NS, readValidatedFailbackContext, redactSecrets, relayHandoffResultToParent,
@@ -10,7 +10,7 @@ import {
 } from "./handoff";
 export { NS } from "./handoff";
 import { computeCooldownExpiry, detectLimitFailure } from "./limit-detector";
-import { evaluateRoute, findTierForRequest } from "./router-engine";
+import { evaluateRoute, findModelCooldown, findTierForRequest } from "./router-engine";
 import type { RecoveryScheduler } from "./recovery-scheduler";
 
 const PREFLIGHT_TIMEOUT_MS = 1500;
@@ -109,7 +109,10 @@ export function registerHooks(
   const expiryTimer = setInterval(expirePending, 60_000);
   expiryTimer.unref();
 
-  async function decide(request: BeforeCreate, paseo: PaseoApi, onModel: (model: string) => void) {
+  async function decide(
+    request: BeforeCreate, paseo: PaseoApi,
+    resolveUsageDeadline: (model: string, catalog: CatalogProvider[]) => number | undefined,
+  ) {
     const { config } = request;
     const settings = await getSettings();
     if (!settings.enabled || !settings.preflightEnabled) return;
@@ -118,10 +121,10 @@ export function registerHooks(
     if (!provider) return;
     const model = config.model?.trim() || defaultModel(catalog, provider);
     if (!model) return;
-    onModel(model);
+    const usageDeadline = resolveUsageDeadline(model, catalog);
     const decision = await evaluateRoute({
       request: { provider, model, cwd, modeId: config.modeId, thinkingOptionId: config.thinkingOptionId },
-      settings, store, healthProber, usageReader, catalog, paseo, cwd,
+      settings, store, healthProber, usageReader, catalog, paseo, cwd, usageDeadline,
     });
     return { decision, fromKey: candidateKey(provider, model),
       originalTier: findTierForRequest(settings.tiers, provider, model, catalog) };
@@ -142,14 +145,22 @@ export function registerHooks(
       // Keep evaluation side-effect free: a late resolution must not report a reroute.
       const { provider } = request.config;
       let model = request.config.model?.trim();
-      const decisionPromise = decide(request, paseo, resolved => { model = resolved; });
+      let catalog: CatalogProvider[] = [];
+      const cooling = () => provider && model && findModelCooldown(store, provider, model, catalog);
+      // Leave time to handle the reader timeout before the outer hook deadline.
+      const usageDeadline = Date.now() + PREFLIGHT_HARD_CAP_MS - 100;
+      const decisionPromise = decide(request, paseo, (resolved, providers) => {
+        model = resolved;
+        catalog = providers;
+        return cooling() ? usageDeadline : undefined;
+      });
       const timedOut = Symbol("timeout");
       const timeout = (ms: number) => new Promise<typeof timedOut>(resolve => {
         timer = setTimeout(() => resolve(timedOut), ms);
       });
       let result = await Promise.race([decisionPromise, timeout(PREFLIGHT_TIMEOUT_MS)]);
       if (disposed || signal.aborted) return;
-      if (result === timedOut && provider && model && store.isCoolingDown(provider, model)) {
+      if (result === timedOut && cooling()) {
         result = await Promise.race([decisionPromise, timeout(PREFLIGHT_HARD_CAP_MS - PREFLIGHT_TIMEOUT_MS)]);
       }
       if (disposed || signal.aborted) return;
