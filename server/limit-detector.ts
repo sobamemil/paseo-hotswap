@@ -66,11 +66,12 @@ export function parseResetTimestamp(text: string, observedAt: Date): Date | null
   return clock && (clock[5] || clock[6]) ? wallClock(clock, observedAt) : null;
 }
 
+const paymentStatus = /\b(?:HTTP\s+|status:?\s+|code\s+)402\b|\(402\)|^\s*(?:\[System Error\]\s*)?402(?::|\s+(?:payment|usage|balance)\b)/i;
 const contextError = /\b(?:context (?:length|window)|(?:prompt|input) (?:is )?too long|maximum context|too many tokens)\b/i;
 const patterns: [LimitReason, RegExp][] = [
   ["monthly_allowance", /\b(?:monthly\b.{0,120}\b(?:allowance|quota|limit)|reached your monthly)\b/i],
   ["weekly_limit", /\bweekly (?:usage )?(?:limit|quota)\b/i],
-  ["spend_cap", /\b(?:spend(?:ing)? (?:cap|limit)|budget (?:reached|exceeded|exhausted)|out of (?:usage )?credits|credit balance|balance exhausted|402|insufficient quota|payment required)\b/i],
+  ["spend_cap", /\b(?:spend(?:ing)? (?:cap|limit)|budget (?:reached|exceeded|exhausted)|out of (?:usage )?credits|credit balance|balance exhausted|insufficient quota|payment required)\b/i],
   ["quota_exhausted", /\b(?:quota (?:has been )?(?:reached|exceeded|exhausted)|exceeded (?:your )?(?:current |daily |monthly )?quota|resource exhausted|usage limit (?:reached|exceeded)|(?:5|five) ?(?:hours?|h) (?:usage )?limit|you(?:['’]?ve| have)? (?:hit|reached) your (?:usage |session |daily |5 hour |five hour )?limit)\b/i],
   ["rate_limit", /\b(?:rate limit(?:ed|ing)?|too many requests|429)\b/i],
   ["provider_overload", /\b(?:overloaded|529|503|service unavailable|temporarily unavailable|(?:at |over )?capacity)\b/i],
@@ -103,11 +104,17 @@ export function detectLimitFailure(params: {
   const { outcome, turnItems, observedAt = new Date(), includeOverload = true } = params;
   if (outcome.kind === "canceled") return null;
   const signals: string[] = [];
-  if (outcome.kind === "failed") signals.push(outcome.error.code ?? "", outcome.error.message);
+  const addCode = (code?: string) => {
+    if (code) signals.push(code === "402" ? "HTTP 402" : code);
+  };
+  if (outcome.kind === "failed") {
+    addCode(outcome.error.code);
+    signals.push(outcome.error.message);
+  }
   const items = turnItems.filter(isItem);
   for (const item of items) {
     if (item.type !== "error" && !(item.type === "notification" && item.level !== "info")) continue;
-    if (typeof item.code === "string") signals.push(item.code);
+    if (typeof item.code === "string") addCode(item.code);
     if (typeof item.message === "string") signals.push(item.message);
     else if (typeof item.text === "string") signals.push(item.text);
   }
@@ -122,7 +129,7 @@ export function detectLimitFailure(params: {
   if (contextError.test(normalized)) return null;
   for (const [reason, pattern] of patterns) {
     if (reason === "provider_overload" && !includeOverload) continue;
-    if (pattern.test(normalized)) {
+    if (pattern.test(normalized) || (reason === "spend_cap" && signals.some(signal => paymentStatus.test(signal)))) {
       // Store a bounded category only, never raw prompts or provider diagnostics.
       return { reason, resetAt: parseResetTimestamp(raw, observedAt), detail: reason.replaceAll("_", " ") };
     }

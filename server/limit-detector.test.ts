@@ -118,7 +118,7 @@ for (const prefix of ["agent executor error: generating and executing", "failed 
   });
 }
 
-for (const message of ["HTTP 402 usage balance exhausted", "402", "balance exhausted", "usage balance exhausted"]) {
+for (const message of ["HTTP 402 usage balance exhausted", "402: denied", "balance exhausted", "usage balance exhausted"]) {
   test("spend cap: " + message, () => {
     assert.equal(failed(message)?.reason, "spend_cap");
     assert.equal(completed({ type: "assistant_message", text: message })?.reason, "spend_cap");
@@ -129,4 +129,20 @@ test("ignore longer numbers and discussion of model errors after tools", () => {
   for (const message of ["request 1402", "HTTP 4020", "id A402B"]) assert.equal(failed(message), null);
   assert.equal(completed({ type: "tool_call" },
     { type: "assistant_message", text: "The model not found error can occur during catalog reloads." }), null);
+});
+
+for (const message of ["at line 402", "port 402", "402 files processed", "402"]) {
+  test("ignore non-status number in " + message, () => {
+    assert.equal(failed(message), null);
+    assert.equal(completed({ type: "assistant_message", text: message }), null);
+  });
+}
+
+test("402 needs status context or a billing stop notice", () => {
+  for (const text of ["HTTP 402", "402 Payment Required", "status 402", "status: 402", "code 402",
+    "request failed (402)", "402: denied", "402 usage depleted", "402 balance low"]) {
+    assert.equal(failed(text)?.reason, "spend_cap", text);
+  }
+  assert.equal(failed("denied", "402")?.reason, "spend_cap");
+  assert.equal(completed({ type: "assistant_message", text: "402 usage depleted" })?.reason, "spend_cap");
 });
