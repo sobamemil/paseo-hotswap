@@ -23,6 +23,7 @@ for (const [message, code, reason] of [
   ["Provider denied", "insufficient_quota", "spend_cap"],
   ["Google API response", "RESOURCE_EXHAUSTED", "quota_exhausted"],
   ["Quota has been exceeded", undefined, "quota_exhausted"],
+  ["You exceeded your current quota, please check your plan", undefined, "quota_exhausted"],
   ["Try again in 45s", "usage_limit_reached", "quota_exhausted"],
   ["HTTP 429", undefined, "rate_limit"],
   ["Provider error", "rate_limit_exceeded", "rate_limit"],
@@ -70,6 +71,8 @@ test("parses absolute, relative, pipe epoch and wall-clock resets", () => {
   assert.equal(iso("resets at 2026-10-09T10:01:02.000Z"), "2026-10-09T10:01:02.000Z");
   assert.equal(iso("limit|1759300000"), new Date(1759300000000).toISOString());
   assert.equal(iso("try again in 2 hours 15 minutes"), "2026-10-08T04:15:00.000Z");
+  assert.equal(iso("Please retry in 19h51m49.422874859s."), new Date(observedAt.getTime() + (19 * 3600 + 51 * 60 + 49.422874859) * 1000).toISOString());
+  assert.equal(iso("retry in 500ms"), undefined);
   assert.equal(iso("after 30m"), "2026-10-08T02:30:00.000Z");
   assert.equal(iso("in 45s"), "2026-10-08T02:00:45.000Z");
   assert.equal(iso("resets 3pm (Asia/Seoul)"), "2026-10-08T06:00:00.000Z");

@@ -9,7 +9,9 @@ import type {
 import type {
   PluginHookAgent, PluginHookContext, PluginHookPayload, PluginHookResult, PluginHooks, PluginServerContext,
 } from "@getpaseo/plugin/server";
+import { PARENT_AGENT_ID_LABEL } from "@getpaseo/protocol/agent-labels";
 import { TIMELINE_NOTICE_KIND } from "../shared/constants";
+import type { HandoffSignal } from "../shared/rpc";
 import { RouterSettingsSchema } from "../shared/settings";
 import type { CatalogProvider } from "../shared/types";
 import { buildCatalog } from "./catalog";
@@ -1313,4 +1315,323 @@ test("cross-tier handoff preserves the source group for recovery", async t => {
   await eventually(() => store.hasHandledTurn(JSON.stringify([agent.id, "t1"])));
   assert.equal(created[0].config.provider, "beta/m2");
   assert.equal(created[0].metadata?.[NS + "tierId"], tier.id);
+});
+
+test("midflight handoff emits live signal before safely archiving superseded source", async t => {
+  const { settings, store, agent, snapshot, paseo, turn, created, invoke } = await fixture(t);
+  const events: string[] = [];
+  const signals: HandoffSignal[] = [];
+  const appended: Array<{ kind: string; data: unknown }> = [];
+  const baseHandle = paseo.agents.ref(agent.id);
+  const trackedHandle = mock<PaseoAgentHandle>({
+    ...baseHandle,
+    setMetadata: async () => { events.push("metadata"); },
+    timeline: mock<PaseoAgentHandle["timeline"]>({
+      ...baseHandle.timeline,
+      append: async item => {
+        events.push("notice");
+        appended.push({ kind: item.kind, data: item.data });
+        return { seq: appended.length, epoch: "e1" };
+      },
+    }),
+    archive: async () => {
+      events.push("archive");
+      return { archivedAt: "2026-12-15T12:00:00Z" };
+    },
+  });
+  paseo.agents.ref = () => trackedHandle;
+  paseo.agents.list = (async () => ({
+    requestId: "r1",
+    entries: [
+      { agent: mock<PaseoAgent>({ id: "archived-child", archivedAt: "2026-12-15T11:00:00Z", labels: { [PARENT_AGENT_ID_LABEL]: agent.id } }), project: null },
+      { agent: mock<PaseoAgent>({ id: "other", labels: { [PARENT_AGENT_ID_LABEL]: "someone-else" } }), project: null },
+    ],
+    pageInfo: { hasMore: false, nextCursor: null },
+  })) as unknown as PaseoApi["agents"]["list"];
+  const off = store.onHandoff(signal => {
+    events.push("emit");
+    signals.push(signal);
+  });
+  t.after(off);
+
+  assert.equal(settings.archiveSupersededSession, true);
+  await turn();
+  await eventually(() => store.hasHandledTurn(JSON.stringify([agent.id, "t1"])));
+  assert.deepEqual(signals, [{
+    kind: "midflight_handoff",
+    sourceAgentId: agent.id,
+    replacementAgentId: "replacement",
+    workspaceId: snapshot.workspaceId,
+  }]);
+  assert.ok(events.includes("archive"));
+  assert.ok(events.indexOf("metadata") < events.indexOf("archive"));
+  assert.ok(events.indexOf("notice") < events.indexOf("archive"));
+  assert.ok(events.indexOf("emit") < events.indexOf("archive"));
+  assert.equal(created[0].metadata?.[NS + "tierName"], "Demo");
+  assert.equal(created[0].metadata?.[NS + "reason"], "Selected first healthy alternative");
+
+  // Destination agent create hook propagates tierName and reason into its own timeline notice.
+  await invoke("agent.create.after", {
+    agent: { ...agent, id: "replacement", metadata: created[0].metadata ?? {} },
+  });
+  await eventually(() => appended.length >= 2);
+  const destinationNotice = appended[appended.length - 1]?.data as { tierName?: string | null; reason?: string };
+  assert.equal(destinationNotice.tierName, "Demo");
+  assert.equal(destinationNotice.reason, "Selected first healthy alternative");
+});
+
+for (const guard of ["disabled", "active_child", "background_work", "list_error"] as const) {
+  test("midflight handoff skips auto-archive when guard triggers: " + guard, async t => {
+    const { settings, store, agent, snapshot, paseo, turn } = await fixture(t);
+    let archived = 0;
+    const baseHandle = paseo.agents.ref(agent.id);
+    const trackedHandle = mock<PaseoAgentHandle>({
+      ...baseHandle,
+      archive: async () => { archived += 1; return { archivedAt: "2026-12-15T12:00:00Z" }; },
+    });
+    paseo.agents.ref = () => trackedHandle;
+    if (guard === "disabled") settings.archiveSupersededSession = false;
+    if (guard === "background_work") snapshot.backgroundWork = { count: 1 };
+    paseo.agents.list = (async (opts?: { page?: { cursor?: string } }) => {
+      if (guard === "list_error") throw new Error("list failed");
+      if (guard === "active_child") {
+        if (!opts?.page?.cursor) {
+          return { requestId: "r1", entries: [], pageInfo: { hasMore: true, nextCursor: "page-2" } };
+        }
+        return {
+          requestId: "r2",
+          entries: [{ agent: mock<PaseoAgent>({ id: "child-1", labels: { [PARENT_AGENT_ID_LABEL]: agent.id } }), project: null }],
+          pageInfo: { hasMore: false, nextCursor: null },
+        };
+      }
+      return { requestId: "r1", entries: [], pageInfo: { hasMore: false, nextCursor: null } };
+    }) as unknown as PaseoApi["agents"]["list"];
+
+    await turn();
+    await eventually(() => store.hasHandledTurn(JSON.stringify([agent.id, "t1"])));
+    assert.equal(archived, 0);
+  });
+}
+
+test("relay-back: still reaches live replacement parent when superseded parent was auto-archived", async t => {
+  const fx = await relayFixture(t, {
+    agents: {
+      "parent-1": {
+        id: "parent-1",
+        provider: "alpha",
+        model: "m1",
+        archivedAt: "2026-12-15T12:00:00Z",
+        metadata: { [NS + "handoffTo"]: "parent-2" },
+      },
+      "parent-2": { id: "parent-2", provider: "beta", model: "m2", status: "idle" },
+      "worker-b": {
+        id: "worker-b", provider: "beta", model: "m2", parentAgentId: "parent-1",
+        metadata: {
+          [NS + "handoffFrom"]: "worker-a",
+          [NS + "relayOriginAgentId"]: "worker-a",
+          [NS + "relayParentId"]: "parent-1",
+        },
+        entries: [{ item: { type: "assistant_message", text: "done after parent archive" } }],
+      },
+    },
+  });
+  await fx.fireTurn("worker-b", { kind: "completed" }, "t1");
+  await eventually(() => fx.sent.length === 1);
+  assert.equal(fx.sent[0].targetId, "parent-2");
+  assert.match(fx.sent[0].message, /done after parent archive/);
+});
+
+test("internal recovery probe agents bypass preflight, notices, cooldowns and handoffs", async t => {
+  const { invoke, cool, agent, dir, notices, store, created } = await fixture(t);
+  await cool();
+  const probeMeta = { [NS + "pinned"]: true, [NS + "probe"]: true, [NS + "routedFrom"]: "alpha::m1" };
+  assert.equal(await invoke("agent.create.before", {
+    request: { workspaceId: null, config: { provider: "alpha", model: "m1", cwd: dir, systemPrompt: "Probe" }, metadata: probeMeta },
+  }), undefined);
+  await invoke("agent.create.after", { agent: { ...agent, id: "probe-1", metadata: probeMeta } });
+  await invoke("agent.turn.after", {
+    agent: { ...agent, id: "probe-1", metadata: probeMeta },
+    turnId: "t-probe",
+    outcome: { kind: "failed", error: { message: "HTTP 429 rate limit" } },
+  });
+  await delay(30);
+  assert.equal(notices.length, 0);
+  assert.equal(created.length, 0);
+  assert.equal(store.listHistory().length, 0);
+});
+
+test("midflight handoff forwards recent validated user images and skips outside paths", async t => {
+  const { dir, entries, turn, store, created, agent } = await fixture(t);
+  const previous = process.env.PASEO_HOME;
+  const uploadsDir = join(dir, "uploads", "u1");
+  const { mkdir } = await import("node:fs/promises");
+  await mkdir(uploadsDir, { recursive: true });
+  const pngBytes = Buffer.from(
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8DwHwAFBQIAX8jx0gAAAABJRU5ErkJggg==",
+    "base64",
+  );
+  const validPath = join(uploadsDir, "screenshot.png");
+  const outsidePath = join(dir, "secret.png");
+  await writeFile(validPath, pngBytes);
+  await writeFile(outsidePath, pngBytes);
+  entries[0].item = {
+    type: "user_message",
+    text: "look at this screenshot",
+    images: [
+      { id: "img-1", fileName: "screenshot.png", mimeType: "image/png", size: pngBytes.length, path: validPath },
+      { id: "img-2", fileName: "secret.png", mimeType: "image/png", size: pngBytes.length, path: outsidePath },
+    ],
+  };
+  try {
+    process.env.PASEO_HOME = dir;
+    await turn();
+    await eventually(() => store.hasHandledTurn(JSON.stringify([agent.id, "t1"])));
+    assert.equal(created.length, 1);
+    assert.deepEqual(created[0].images, [{ data: pngBytes.toString("base64"), mimeType: "image/png" }]);
+    assert.match(created[0].prompt ?? "", /screenshot\.png/);
+  } finally {
+    if (previous === undefined) delete process.env.PASEO_HOME;
+    else process.env.PASEO_HOME = previous;
+  }
+});
+
+test("midflight handoff probes unverified backup before creating chat and skips dead backup to next healthy model", async t => {
+  const { settings, services, store, agent, turn, created, paseo } = await fixture(t);
+  settings.tiers[0].candidates.push({ id: "three", provider: "gamma", model: "m3", enabled: true });
+  const origCatalog = services.healthProber.getCatalogProviders;
+  services.healthProber.getCatalogProviders = async api => [
+    ...(await origCatalog(api)),
+    { id: "gamma", label: "G", status: "available", modes: [], models: [{ id: "m3", label: "Three", aliases: [], thinkingOptions: [] }] },
+  ];
+  // beta has no Usage API data (remainingPct: null); gamma reports 90% via Usage API.
+  services.usageReader.assess = async (_api, provider) => provider === "beta"
+    ? { exhausted: false, remainingPct: null, resetsAt: null, detail: "Usage unknown" }
+    : { exhausted: false, remainingPct: 90, resetsAt: null, detail: "Usage available" };
+
+  const probed: string[] = [];
+  const baseCreate = paseo.agents.create;
+  paseo.agents.create = (async opts => {
+    if (opts.metadata?.[NS + "probe"]) {
+      probed.push(opts.config.provider);
+      return mock<PaseoAgentHandle>({
+        id: "probe-" + probed.length,
+        waitForFinish: async () => ({
+          status: "error",
+          final: null,
+          error: "You exceeded your current quota. Please retry in 2 hours.",
+          lastMessage: null,
+        }),
+        timeline: mock<PaseoAgentHandle["timeline"]>({
+          refetch: async () => mock<Awaited<ReturnType<PaseoAgentHandle["timeline"]["refetch"]>>>({ entries: [] }),
+        }),
+        archive: async () => ({ archivedAt: new Date().toISOString() }),
+      });
+    }
+    return baseCreate(opts);
+  }) as PaseoApi["agents"]["create"];
+
+  await turn();
+  await eventually(() => store.hasHandledTurn(JSON.stringify([agent.id, "t1"])));
+  assert.deepEqual(probed, ["beta/m2"], "must probe usage-unsupported backup beta before swapping");
+  assert.equal(created.length, 1, "must not create a doomed chat on beta");
+  assert.equal(created[0].config.provider, "gamma/m3", "must jump directly to verified gamma");
+  assert.ok(store.isCoolingDown("beta", "m2"), "must record cooldown for dead probed backup beta");
+});
+
+test("image forwarding rejects symlinks/svg, caps at 4 newest images, and retries text-only targets without images", async t => {
+  const { dir, entries, turn, store, created, agent, paseo } = await fixture(t);
+  const { mkdir } = await import("node:fs/promises");
+  const uploadsDir = join(dir, "uploads", "u2");
+  await mkdir(uploadsDir, { recursive: true });
+  const pngBytes = Buffer.from(
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8DwHwAFBQIAX8jx0gAAAABJRU5ErkJggg==",
+    "base64",
+  );
+  const outsideFile = join(dir, "outside.png");
+  await writeFile(outsideFile, pngBytes);
+  const linkPath = join(uploadsDir, "linked.png");
+  await symlink(outsideFile, linkPath);
+  const svgPath = join(uploadsDir, "vector.svg");
+  await writeFile(svgPath, "<svg/>");
+
+  const validFiles: string[] = [];
+  for (let i = 0; i < 5; i++) {
+    const file = join(uploadsDir, `img-${i}.png`);
+    await writeFile(file, Buffer.concat([pngBytes, Buffer.from([i])]));
+    validFiles.push(file);
+  }
+  entries[0].item = {
+    type: "user_message",
+    text: "five images plus unsafe ones",
+    images: [
+      ...validFiles.map((file, i) => ({
+        id: "ok-" + i, fileName: `img-${i}.png`, mimeType: "image/png", size: pngBytes.length + 1, path: file,
+      })),
+      { id: "sym", fileName: "linked.png", mimeType: "image/png", size: pngBytes.length, path: linkPath },
+      { id: "svg", fileName: "vector.svg", mimeType: "image/svg+xml", size: 6, path: svgPath },
+    ],
+  };
+
+  let attempts = 0;
+  let capturedWithImages: PaseoWorkspaceAgentCreateOptions["images"];
+  const wsRef = paseo.workspaces.ref("ws");
+  const origWsCreate = wsRef.agents.create;
+  wsRef.agents.create = async opts => {
+    attempts++;
+    if (attempts === 1 && opts.images?.length) {
+      capturedWithImages = opts.images;
+      throw new Error("Target model does not support image inputs");
+    }
+    return origWsCreate(opts);
+  };
+  paseo.workspaces.ref = () => wsRef;
+
+  const previous = process.env.PASEO_HOME;
+  try {
+    process.env.PASEO_HOME = dir;
+    await turn();
+    await eventually(() => store.hasHandledTurn(JSON.stringify([agent.id, "t1"])));
+    assert.equal(attempts, 2, "must retry once without images when target rejects vision");
+    assert.equal(capturedWithImages?.length, 4, "must cap at newest 4 safe raster images");
+    assert.deepEqual(
+      capturedWithImages?.map(img => Buffer.from(img.data, "base64").at(-1)),
+      [1, 2, 3, 4],
+      "must preserve chronological order of the newest 4 images",
+    );
+    assert.equal(created.length, 1);
+    assert.equal(created[0].images, undefined);
+    assert.match(created[0].prompt ?? "", /could not be forwarded/i);
+  } finally {
+    if (previous === undefined) delete process.env.PASEO_HOME;
+    else process.env.PASEO_HOME = previous;
+  }
+});
+
+test("midflight pre-swap probe skips local healthCheckUrl candidates and falls back on lone retryable timeout", async t => {
+  const { settings, services, store, agent, turn, created, paseo } = await fixture(t);
+  services.usageReader.assess = async () => ({ exhausted: false, remainingPct: null, resetsAt: null, detail: "Usage unknown" });
+  let probeCount = 0;
+  const baseCreate = paseo.agents.create;
+  paseo.agents.create = (async opts => {
+    if (opts.metadata?.[NS + "probe"]) {
+      probeCount++;
+      return mock<PaseoAgentHandle>({
+        id: "probe-timeout",
+        waitForFinish: async () => ({ status: "timeout", final: null, error: null, lastMessage: null }),
+        timeline: mock<PaseoAgentHandle["timeline"]>({
+          refetch: async () => mock<Awaited<ReturnType<PaseoAgentHandle["timeline"]["refetch"]>>>({ entries: [] }),
+        }),
+        archive: async () => ({ archivedAt: new Date().toISOString() }),
+      });
+    }
+    return baseCreate(opts);
+  }) as PaseoApi["agents"]["create"];
+
+  // Lone candidate whose probe times out transiently should still be tried rather than stranding the user.
+  await turn();
+  await eventually(() => store.hasHandledTurn(JSON.stringify([agent.id, "t1"])));
+  assert.equal(probeCount, 1);
+  assert.equal(created.length, 1);
+  assert.equal(created[0].config.provider, "beta/m2");
+  assert.equal(store.isCoolingDown("beta", "m2"), null);
 });

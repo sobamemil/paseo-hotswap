@@ -240,7 +240,15 @@ function RunningPillIcon({ size = 14, color }: PluginIconProps) {
   );
 }
 
-export function RouterPill({ agentId, host, theme, openPopover }: PluginComposerPillItemProps) {
+type RouterPillProps = PluginComposerPillItemProps & {
+  trackVisibleAgent?: (workspaceId: string, agentId: string) => () => void;
+};
+
+export function RouterPill({ workspaceId, agentId, host, theme, openPopover, trackVisibleAgent }: RouterPillProps) {
+  useEffect(() => {
+    if (!trackVisibleAgent || !workspaceId || !agentId) return;
+    return trackVisibleAgent(workspaceId, agentId);
+  }, [trackVisibleAgent, workspaceId, agentId]);
   const { provider, model, source, isRunning, isCurrentModelCooling, providers } = useRoutingInfo(agentId, host.id);
   const settings = useSettings(routerSettings);
   const alwaysShow = settings.status === "ready" ? (settings.values.alwaysShowActiveModel ?? true) : true;

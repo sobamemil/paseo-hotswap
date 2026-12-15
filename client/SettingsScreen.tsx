@@ -61,6 +61,7 @@ function OptionWithHelp({
 const switchingSwitches = [
   ["preflightEnabled", "preflightHint"],
   ["midflightFailoverEnabled", "midflightHint"],
+  ["archiveSupersededSession", "archiveSupersededSessionHint"],
   ["autoFailbackEnabled", "autoFailbackHint"],
   ["alwaysShowActiveModel", "alwaysShowActiveModelHint"],
 ] as const;

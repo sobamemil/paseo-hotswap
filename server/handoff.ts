@@ -1,26 +1,42 @@
 import type { PaseoApi, PaseoWorkspaceAgentCreateOptions } from "@getpaseo/client";
 import type { PluginHookAgent, PluginNotifications } from "@getpaseo/plugin/server";
+import { PARENT_AGENT_ID_LABEL } from "@getpaseo/protocol/agent-labels";
 import type { AgentTimelineItem, JsonValue } from "@getpaseo/protocol/agent-types";
 import { randomUUID } from "node:crypto";
 import { constants as fsConstants } from "node:fs";
-import { chmod, lstat, mkdir, open, readdir, unlink, writeFile } from "node:fs/promises";
+import { chmod, lstat, mkdir, open, readdir, realpath, unlink, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
-import { basename, dirname, join, resolve } from "node:path";
+import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import type { RouterSettings } from "../shared/settings";
 import { METADATA_NS, PLUGIN_ID, TIMELINE_NOTICE_KIND } from "../shared/constants";
 import { candidateKey, resolveFriendlyDisplay, type TimelineNoticeData } from "../shared/types";
 import { buildCatalog } from "./catalog";
 import type { CooldownStore } from "./cooldown-store";
 import type { HealthProber } from "./health-probe";
+import { computeCooldownExpiry } from "./limit-detector";
+import { createRecoveryProber, type RecoveryProber } from "./recovery-probe";
 import { evaluateRoute, findTierForRequest } from "./router-engine";
 import type { UsageReader } from "./usage-reader";
 
 export const NS = METADATA_NS;
 export const INLINE_CONTEXT_BUDGET = 16 * 1024;
+export const MAX_HANDOFF_IMAGES = 4;
+const MAX_SINGLE_IMAGE_BYTES = 5 * 1024 * 1024;
+const MAX_TOTAL_IMAGES_BYTES = 10 * 1024 * 1024;
+const MIDFLIGHT_PROBE_TIMEOUT_MS = 12_000;
+const MAX_PRESWAP_PROBES = 6;
+const SAFE_IMAGE_MIMES = new Set(["image/png", "image/jpeg", "image/webp", "image/gif"]);
+const VISION_UNSUPPORTED_RE = /\b(?:image|vision|multimodal)\b.{0,80}\b(?:not supported|unsupported|cannot|disabled|invalid|rejected)\b|\b(?:does not support|doesn't support|unsupported)\b.{0,80}\b(?:image|vision|multimodal|attachment)\b/i;
 const OVERFLOW_TRANSCRIPT_BUDGET = 100 * 1024;
 const MAX_EXCERPT_BYTES = 16 * 1024;
 const MAX_FAILBACK_CONTEXT_BYTES = 64 * 1024;
+const MAX_CHILD_AGENT_PAGES = 25;
 const inFlightHandoffs = new WeakMap<CooldownStore, Map<string, Promise<void>>>();
+
+export interface HandoffImage {
+  data: string;
+  mimeType: string;
+}
 
 export function resolveHandoffsDir(customDir?: string): string {
   if (customDir?.trim()) {
@@ -50,15 +66,127 @@ export async function appendNotice(paseo: PaseoApi, id: string, data: TimelineNo
   }
 }
 
+function safeImageLabel(fileName: string, mimeType: string): string {
+  const cleanName = basename(fileName).replace(/[\r\n\t<>[\]]+/g, " ").trim().slice(0, 80);
+  const cleanMime = mimeType.replace(/[^a-z0-9/+.-]/gi, "").slice(0, 40);
+  return cleanName
+    ? `[Attached image: ${cleanName}${cleanMime ? ` (${cleanMime})` : ""}]`
+    : `[Attached image${cleanMime ? ` (${cleanMime})` : ""}]`;
+}
+
+function defaultAllowedImageDirs(): string[] {
+  const paseoHome = process.env.PASEO_HOME?.trim() || join(homedir(), ".paseo");
+  return [
+    resolve(join(paseoHome, "uploads")),
+    resolve(join(paseoHome, "paseo-attachments")),
+  ];
+}
+
+function isInsideRoot(target: string, root: string): boolean {
+  const rel = relative(root, target);
+  return rel !== "" && !rel.startsWith("..") && !isAbsolute(rel);
+}
+
+export async function extractHandoffImages(
+  items: readonly AgentTimelineItem[],
+  options: { allowedDirs?: readonly string[]; maxImages?: number } = {},
+): Promise<HandoffImage[]> {
+  const maxImages = options.maxImages ?? MAX_HANDOFF_IMAGES;
+  if (maxImages <= 0) return [];
+  const rawRoots = (options.allowedDirs?.length ? options.allowedDirs : defaultAllowedImageDirs()).map(dir => resolve(dir));
+  const canonicalRoots = await Promise.all(rawRoots.map(async root => {
+    try { return await realpath(root); } catch { return root; }
+  }));
+  const roots = [...new Set([...rawRoots, ...canonicalRoots])];
+  const seenPaths = new Set<string>();
+  const collected: HandoffImage[] = [];
+  let totalBytes = 0;
+
+  for (let i = items.length - 1; i >= 0 && collected.length < maxImages; i--) {
+    const item = items[i];
+    if (item.type !== "user_message" || !item.images?.length) continue;
+    for (let j = item.images.length - 1; j >= 0 && collected.length < maxImages; j--) {
+      const image = item.images[j];
+      const mimeType = typeof image.mimeType === "string" ? image.mimeType.trim().toLowerCase() : "";
+      if (!SAFE_IMAGE_MIMES.has(mimeType)) continue;
+      if (typeof image.path !== "string" || !image.path.trim()) continue;
+      const targetPath = resolve(image.path);
+      if (seenPaths.has(targetPath)) continue;
+      seenPaths.add(targetPath);
+      try {
+        const parentReal = await realpath(dirname(targetPath));
+        const safeTarget = join(parentReal, basename(targetPath));
+        if (!roots.some(root => isInsideRoot(safeTarget, root))) continue;
+        const fileStat = await lstat(safeTarget);
+        if (fileStat.isSymbolicLink() || !fileStat.isFile() || fileStat.size <= 0 || fileStat.size > MAX_SINGLE_IMAGE_BYTES) {
+          continue;
+        }
+        if (totalBytes + fileStat.size > MAX_TOTAL_IMAGES_BYTES) continue;
+        const handle = await open(safeTarget, fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW);
+        try {
+          const openedStat = await handle.stat();
+          if (!openedStat.isFile() || openedStat.dev !== fileStat.dev || openedStat.ino !== fileStat.ino ||
+            openedStat.size <= 0 || openedStat.size > MAX_SINGLE_IMAGE_BYTES ||
+            totalBytes + openedStat.size > MAX_TOTAL_IMAGES_BYTES) {
+            continue;
+          }
+          const buffer = Buffer.alloc(openedStat.size);
+          const { bytesRead } = await handle.read(buffer, 0, openedStat.size, 0);
+          if (bytesRead <= 0) continue;
+          totalBytes += bytesRead;
+          collected.push({ data: buffer.subarray(0, bytesRead).toString("base64"), mimeType });
+        } finally {
+          await handle.close();
+        }
+      } catch {
+        // Missing, unreadable, or outside-boundary images are skipped safely.
+      }
+    }
+  }
+  return collected.reverse();
+}
+
+export async function createAgentWithImageFallback(
+  paseo: PaseoApi,
+  workspaceId: string | null | undefined,
+  cwd: string,
+  options: PaseoWorkspaceAgentCreateOptions,
+) {
+  const create = (opts: PaseoWorkspaceAgentCreateOptions) => workspaceId
+    ? paseo.workspaces.ref(workspaceId).agents.create(opts)
+    : paseo.agents.create({ ...opts, cwd });
+  try {
+    return await create(options);
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    if (!options.images?.length || !VISION_UNSUPPORTED_RE.test(message)) {
+      throw error;
+    }
+    const { images: _dropped, ...withoutImages } = options;
+    const note = "\n\n[Note: Attached images from the previous session could not be forwarded because this model does not accept image inputs.]";
+    return await create({
+      ...withoutImages,
+      ...(withoutImages.prompt ? { prompt: withoutImages.prompt + note } : {}),
+    });
+  }
+}
+
 function plainText(item: AgentTimelineItem): string | null {
   switch (item.type) {
-    case "user_message":
+    case "user_message": {
+      if (!item.images?.length) return item.text;
+      const notes = item.images
+        .map(image => safeImageLabel(image.fileName || "", image.mimeType || ""))
+        .join("\n");
+      const trimmed = item.text.trim();
+      return trimmed ? `${item.text}\n${notes}` : notes;
+    }
     case "assistant_message": return item.text;
     case "error":
     case "notification": return item.message;
     case "todo": return item.items.map(task => (task.completed ? "[x] " : "[ ] ") + task.text).join("\n");
     case "tool_call": return item.name + ": " + item.status;
-    default: return null; // No internal reasoning, tool payloads, attachments or plugin data.
+    default: return null; // No internal reasoning, tool payloads or plugin data.
   }
 }
 
@@ -274,8 +402,10 @@ export interface RoutingServices {
   store: CooldownStore;
   usageReader: UsageReader;
   healthProber: HealthProber;
+  recoveryProber?: RecoveryProber;
   notifications: PluginNotifications;
   handoffsDir?: string;
+  allowedImageDirs?: readonly string[];
 }
 
 interface HandoffInput extends RoutingServices {
@@ -330,6 +460,63 @@ export async function hasLiveReplacement(paseo: PaseoApi, id: string): Promise<b
     return Boolean(replacement && !replacement.archivedAt);
   } catch {
     return true;
+  }
+}
+
+// Fail closed when active children cannot be confirmed absent: archiving a parent cascades to them.
+async function hasActiveChildAgents(paseo: PaseoApi, parentAgentId: string): Promise<boolean> {
+  if (typeof paseo.agents?.list !== "function") return true;
+  const seen = new Set<string>();
+  let cursor: string | undefined;
+  try {
+    for (let count = 0; count < MAX_CHILD_AGENT_PAGES; count++) {
+      const page = await paseo.agents.list({ includeBackground: true, page: { limit: 200, cursor } });
+      for (const { agent } of page.entries) {
+        if (agent.id === parentAgentId || agent.archivedAt) continue;
+        const linkedParent = agent.labels?.[PARENT_AGENT_ID_LABEL]
+          ?? ("parentAgentId" in agent && typeof agent.parentAgentId === "string" ? agent.parentAgentId : null);
+        if (linkedParent === parentAgentId) return true;
+      }
+      const next = page.pageInfo?.nextCursor;
+      if (!next) return false;
+      if (seen.has(next)) return true;
+      seen.add(next);
+      cursor = next;
+    }
+    return true;
+  } catch {
+    return true;
+  }
+}
+
+async function archiveSupersededSourceIfSafe(input: {
+  paseo: PaseoApi;
+  source: ReturnType<PaseoApi["agents"]["ref"]>;
+  agentId: string;
+  expectedLastUserMessageAt: string | null;
+}): Promise<boolean> {
+  const { paseo, source, agentId, expectedLastUserMessageAt } = input;
+  if (typeof source.archive !== "function") return false;
+  try {
+    const current = (await source.refresh())?.agent;
+    if (!current || current.archivedAt || current.internal) return false;
+    if (
+      current.status === "running" ||
+      current.status === "initializing" ||
+      current.activeTurn ||
+      (current.pendingPermissions?.length ?? 0) > 0 ||
+      (current.backgroundWork?.count ?? 0) > 0 ||
+      (current.lastUserMessageAt ?? null) !== expectedLastUserMessageAt
+    ) {
+      return false;
+    }
+    if (await hasActiveChildAgents(paseo, agentId)) return false;
+    await source.archive();
+    return true;
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    console.warn("[hotswap] Failed to archive superseded agent:", redactSecrets(message));
+    return false;
   }
 }
 
@@ -390,10 +577,70 @@ async function performHandoff(input: HandoffInput, targetReady: () => void): Pro
     visitedKeys.add(fromKey);
     const cwd = snapshot.cwd;
     const catalog = await buildCatalog(paseo, healthProber, { cwd });
-    const decision = await evaluateRoute({
+    const prober = input.recoveryProber ?? createRecoveryProber({ handoffsDir: input.handoffsDir });
+    let decision = await evaluateRoute({
       request: { provider, model, modeId: snapshot.currentModeId ?? undefined, thinkingOptionId: snapshot.thinkingOptionId ?? undefined, cwd },
       settings, catalog, store, healthProber, usageReader, paseo, visitedKeys, cwd,
     });
+    let unavailableFallback: typeof decision | null = null;
+    for (let probes = 0; probes < MAX_PRESWAP_PROBES && decision.action === "reroute" && decision.target; probes++) {
+      const candidateTarget = decision.target;
+      const candidateToKey = candidateKey(candidateTarget.provider, candidateTarget.model);
+      if (visitedKeys.has(candidateToKey)) {
+        return exhausted("Target already visited", decision.tier?.name ?? null);
+      }
+      const checkedHealth = decision.checked.find(entry => entry.key.toLowerCase() === candidateToKey.toLowerCase());
+      const tierCandidate = decision.tier?.candidates.find(
+        entry => candidateKey(entry.provider, entry.model).toLowerCase() === candidateToKey.toLowerCase(),
+      );
+      // Models with Paseo Usage API data or a passing local HTTP check do not need an extra live ping.
+      const needsPreSwapProbe = checkedHealth?.remainingPct === null && !tierCandidate?.healthCheckUrl;
+      if (!needsPreSwapProbe) {
+        break;
+      }
+      const probeOutcome = await prober.probe({
+        paseo,
+        settings,
+        catalog,
+        provider: candidateTarget.provider,
+        model: candidateTarget.model,
+        timeoutMs: MIDFLIGHT_PROBE_TIMEOUT_MS,
+      });
+      if (probeOutcome.kind === "healthy") {
+        break;
+      }
+      visitedKeys.add(candidateToKey);
+      if (probeOutcome.kind === "limited") {
+        const observedAt = new Date();
+        const cooled = await store.setCooldown({
+          provider: candidateTarget.provider,
+          model: candidateTarget.model,
+          reason: probeOutcome.detection.reason,
+          detail: redactSecrets(probeOutcome.detection.detail),
+          now: observedAt,
+          expiresAt: computeCooldownExpiry(probeOutcome.detection, settings, observedAt),
+          resetKnown: probeOutcome.detection.resetAt !== null && probeOutcome.detection.resetAt > observedAt,
+        });
+        await store.recordEvent({
+          kind: "cooldown_recorded",
+          tierId: decision.tier?.id ?? null,
+          fromKey: cooled.key,
+          toKey: null,
+          agentId,
+          replacementAgentId: null,
+          reason: probeOutcome.detection.reason,
+        });
+      } else if (probeOutcome.retryable && !unavailableFallback) {
+        unavailableFallback = decision;
+      }
+      decision = await evaluateRoute({
+        request: { provider, model, modeId: snapshot.currentModeId ?? undefined, thinkingOptionId: snapshot.thinkingOptionId ?? undefined, cwd },
+        settings, catalog, store, healthProber, usageReader, paseo, visitedKeys, cwd,
+      });
+    }
+    if ((decision.action === "exhausted" || decision.action !== "reroute" || !decision.target) && unavailableFallback?.target) {
+      decision = unavailableFallback;
+    }
     const { target, tier } = decision;
     if (decision.action === "exhausted") {
       return exhausted(decision.reason, tier?.name ?? null);
@@ -403,7 +650,7 @@ async function performHandoff(input: HandoffInput, targetReady: () => void): Pro
       return { kind: "skipped", reason: "unmatched" };
     }
     const toKey = candidateKey(target.provider, target.model);
-    if (visitedKeys.has(toKey)) {
+    if (visitedKeys.has(toKey) && decision !== unavailableFallback) {
       return exhausted("Target already visited", tier?.name ?? null);
     }
     const page = await source.timeline.refetch({ direction: "tail", limit: 120, projection: "projected" });
@@ -412,7 +659,10 @@ async function performHandoff(input: HandoffInput, targetReady: () => void): Pro
       return { kind: "skipped", reason: "transcript_unavailable" };
     }
     const items = page.entries.map(e => e.item);
-    const inline = renderInlineTranscript(items);
+    const [inline, images] = await Promise.all([
+      Promise.resolve(renderInlineTranscript(items)),
+      extractHandoffImages(items, { allowedDirs: input.allowedImageDirs }),
+    ]);
     let overflowPath: string | undefined;
     if (inline.truncated) {
       overflowPath = await transcriptFile(agentId, items, input.handoffsDir);
@@ -423,7 +673,13 @@ async function performHandoff(input: HandoffInput, targetReady: () => void): Pro
     const relayParentId = typeof metadata[NS + "relayParentId"] === "string" && metadata[NS + "relayParentId"]
       ? metadata[NS + "relayParentId"] : (agent.parentAgentId || undefined);
     const originalTierId = metadata[NS + "tierId"];
+    const rawFailbackTotal = metadata[NS + "failbackResumesTotal"];
+    const failbackResumesTotal = typeof rawFailbackTotal === "number"
+      && Number.isSafeInteger(rawFailbackTotal) && rawFailbackTotal > 0
+      ? rawFailbackTotal
+      : undefined;
     const sourceTier = findTierForRequest(settings.tiers, provider, model, catalog);
+    const reason = redactSecrets(decision.reason);
     const options: PaseoWorkspaceAgentCreateOptions = {
       config: {
         provider: target.provider + "/" + target.model,
@@ -438,12 +694,15 @@ async function performHandoff(input: HandoffInput, targetReady: () => void): Pro
         ...safeMetadata(metadata),
         [NS + "pinned"]: true, [NS + "hops"]: hops + 1, [NS + "handoffFrom"]: agentId,
         [NS + "visited"]: [...visitedKeys, toKey], [NS + "routedFrom"]: fromKey,
-        [NS + "routedTo"]: toKey,
+        [NS + "routedTo"]: toKey, [NS + "reason"]: reason,
+        ...(tier?.name ? { [NS + "tierName"]: tier.name } : {}),
         [NS + "tierId"]: typeof originalTierId === "string" ? originalTierId : sourceTier?.id ?? tier?.id ?? null,
         [NS + "relayOriginAgentId"]: relayOriginAgentId,
         ...(relayParentId ? { [NS + "relayParentId"]: relayParentId } : {}),
+        ...(failbackResumesTotal !== undefined ? { [NS + "failbackResumesTotal"]: failbackResumesTotal } : {}),
       },
       prompt: buildContinuationPrompt(inline.context, overflowPath),
+      ...(images.length ? { images } : {}),
     };
     // The source may have restarted while the catalog and transcript were loading.
     const latest = (await source.refresh())?.agent;
@@ -455,9 +714,7 @@ async function performHandoff(input: HandoffInput, targetReady: () => void): Pro
     if (latest.status === "running" || latest.activeTurn || (latest.pendingPermissions?.length ?? 0) > 0) {
       return { kind: "skipped", reason: "busy" };
     }
-    const replacement = snapshot.workspaceId
-      ? await paseo.workspaces.ref(snapshot.workspaceId).agents.create(options)
-      : await paseo.agents.create({ ...options, cwd });
+    const replacement = await createAgentWithImageFallback(paseo, snapshot.workspaceId, cwd, options);
     unclaimedPath = undefined;
     const replacementAgentId = replacement.id;
     store.recordHandoffTarget(agentId, replacementAgentId, {
@@ -465,7 +722,6 @@ async function performHandoff(input: HandoffInput, targetReady: () => void): Pro
       fromKey,
     });
     targetReady();
-    const reason = redactSecrets(decision.reason);
     const fromDisplay = resolveFriendlyDisplay(catalog, provider, model);
     const toDisplay = resolveFriendlyDisplay(catalog, target.provider, target.model);
     await Promise.allSettled([
@@ -478,6 +734,20 @@ async function performHandoff(input: HandoffInput, targetReady: () => void): Pro
         open: { type: "agent", agentId: replacementAgentId },
       })),
     ]);
+    store.emitHandoff({
+      kind: "midflight_handoff",
+      sourceAgentId: agentId,
+      replacementAgentId,
+      workspaceId: latest.workspaceId ?? null,
+    });
+    if (settings.archiveSupersededSession) {
+      await archiveSupersededSourceIfSafe({
+        paseo,
+        source,
+        agentId,
+        expectedLastUserMessageAt: latest.lastUserMessageAt ?? null,
+      });
+    }
     return { kind: "handed_off", replacementAgentId };
   } finally {
     if (unclaimedPath) await unlink(unclaimedPath).catch(() => undefined);
@@ -527,13 +797,14 @@ async function resolveLiveParentId(paseo: PaseoApi, store: CooldownStore, initia
     visited.add(currentId);
     await waitForHandoffTarget(store, currentId);
     const snap = (await paseo.agents.ref(currentId).refresh())?.agent;
-    if (!snap || snap.archivedAt || snap.internal) return null;
+    if (!snap || snap.internal) return null;
     const nextId = await waitForHandoffTarget(store, currentId) ?? snap.metadata?.[NS + "handoffTo"];
     if (typeof nextId === "string" && nextId) {
       if (visited.has(nextId) || hop >= MAX_PARENT_HOP_FOLLOW) return null;
       currentId = nextId;
       continue;
     }
+    if (snap.archivedAt) return null;
     return currentId;
   }
   return null;

@@ -184,3 +184,249 @@ test("running labels match the English and Korean UI", async () => {
   assert.equal(messages.resources.en.pill.running, "Running");
   assert.equal((messages.resources.ko as typeof messages.resources.en).pill.running, "실행 중");
 });
+
+test("openAgentDirect jumps via paseo:// link, falls back to workspace layout, then status screen", async () => {
+  const { buildPaseoAgentLink, openAgentDirect } = await import("../client/agent-navigation.js");
+  assert.equal(buildPaseoAgentLink("host/1", "agent 2"), "paseo://h/host%2F1/agent/agent%202");
+  assert.equal(buildPaseoAgentLink(" ", "agent-2"), null);
+
+  const openedUrls: string[] = [];
+  const openedPanels: unknown[] = [];
+  const openedScreens: unknown[] = [];
+  const layout = () => ({
+    open: (target: unknown, options: unknown) => {
+      openedPanels.push({ target, options });
+      return { tabId: "t2", paneId: "p1" };
+    },
+  }) as unknown as import("@getpaseo/plugin/client").PluginWorkspaceLayout;
+
+  assert.equal(await openAgentDirect({
+    hostId: "srv-1",
+    agentId: "ag-2",
+    workspaceId: "ws-1",
+    openExternalUrl: async url => { openedUrls.push(url); },
+    workspaceLayout: layout,
+    openScreen: input => { openedScreens.push(input); },
+  }), "link");
+  assert.deepEqual(openedUrls, ["paseo://h/srv-1/agent/ag-2"]);
+  assert.equal(openedPanels.length, 0);
+  assert.equal(openedScreens.length, 0);
+
+  assert.equal(await openAgentDirect({
+    hostId: "srv-1",
+    agentId: "ag-2",
+    workspaceId: "ws-1",
+    openExternalUrl: async () => { throw new Error("link failed"); },
+    workspaceLayout: layout,
+    openScreen: input => { openedScreens.push(input); },
+  }), "layout");
+  assert.deepEqual(openedPanels, [{
+    target: { panelId: "paseo/agent", params: { agentId: "ag-2" } },
+    options: { intent: "reveal" },
+  }]);
+  assert.equal(openedScreens.length, 0);
+
+  assert.equal(await openAgentDirect({
+    hostId: "srv-1",
+    agentId: "ag-2",
+    workspaceId: null,
+    openExternalUrl: async () => { throw new Error("link failed"); },
+    openScreen: input => { openedScreens.push(input); },
+  }), "screen");
+  assert.deepEqual(openedScreens, [{ screenId: "status", params: { agentId: "ag-2" } }]);
+});
+
+test("createHandoffFollower auto-switches focused/split chats, survives archive race, and skips failback", async () => {
+  const { ARCHIVE_RACE_WINDOW_MS, createHandoffFollower } = await import("../client/agent-navigation.js");
+  type LayoutState = import("@getpaseo/plugin/client").PluginWorkspaceLayoutState;
+  type Layout = import("@getpaseo/plugin/client").PluginWorkspaceLayout;
+
+  let clock = 10_000;
+  const otherTab: LayoutState["tabs"][number] = {
+    id: "tab-other", paneId: "p2", panelId: "paseo/agent", params: { agentId: "ag-other" }, locations: ["workspace"], title: "O", modified: false,
+  };
+  let state: LayoutState = {
+    panes: [
+      { id: "p1", kind: "main", tabIds: ["tab-a"], activeTabId: "tab-a" },
+      { id: "p2", kind: "main", tabIds: ["tab-other"], activeTabId: "tab-other" },
+    ],
+    tabs: [
+      { id: "tab-a", paneId: "p1", panelId: "paseo/agent", params: { agentId: "ag-1" }, locations: ["workspace"], title: "A", modified: false },
+      otherTab,
+    ],
+    focusedPaneId: "p1",
+    focusedTabId: "tab-a",
+    explorer: { visible: false },
+  };
+  const listeners = new Set<() => void>();
+  const opens: Array<{ target: unknown; options: unknown }> = [];
+  const fakeLayout: Layout = {
+    workspaceId: "ws-1",
+    open(target, options) { opens.push({ target, options }); return { tabId: "tab-new", paneId: "p1" }; },
+    focus() {},
+    close() {},
+    move: () => ({ tabId: "tab-new", paneId: "p1" }),
+    closePane() {},
+    explorer: { show() {}, hide() {}, toggle() {} },
+    get: () => state,
+    subscribe(listener) {
+      const fn = () => listener({ type: "changed" });
+      listeners.add(fn);
+      return () => { listeners.delete(fn); };
+    },
+  };
+  const notify = () => { for (const fn of listeners) fn(); };
+  const follower = createHandoffFollower(() => fakeLayout, () => clock);
+
+  // Ignores idle priority_failback so user is not yanked away while reading a completed reply,
+  // but follows priority_failback when unfinished work was auto-resumed.
+  assert.equal(follower.handleHandoff({
+    kind: "priority_failback", sourceAgentId: "ag-1", replacementAgentId: "ag-fb", workspaceId: "ws-1",
+  }), false);
+  assert.equal(follower.handleHandoff({
+    kind: "priority_failback", sourceAgentId: "ag-1", replacementAgentId: "ag-fb-idle", workspaceId: "ws-1", autoResumed: false,
+  }), false);
+  assert.equal(opens.length, 0);
+  assert.equal(follower.handleHandoff({
+    kind: "priority_failback", sourceAgentId: "ag-1", replacementAgentId: "ag-fb-run", workspaceId: "ws-1", autoResumed: true,
+  }), true);
+  assert.deepEqual(opens.pop(), {
+    target: { panelId: "paseo/agent", params: { agentId: "ag-fb-run" } },
+    options: { placement: { type: "pane", paneId: "p1" }, intent: "reveal" },
+  });
+
+  // Switches focused pane with reveal and deduplicates repeat signals.
+  assert.equal(follower.handleHandoff({
+    kind: "midflight_handoff", sourceAgentId: "ag-1", replacementAgentId: "ag-2", workspaceId: "ws-1",
+  }), true);
+  assert.equal(follower.handleHandoff({
+    kind: "midflight_handoff", sourceAgentId: "ag-1", replacementAgentId: "ag-2", workspaceId: "ws-1",
+  }), false);
+  assert.deepEqual(opens[0], {
+    target: { panelId: "paseo/agent", params: { agentId: "ag-2" } },
+    options: { placement: { type: "pane", paneId: "p1" }, intent: "reveal" },
+  });
+
+  // Visible in secondary split pane updates in background without stealing focus.
+  state = {
+    ...state,
+    focusedPaneId: "p2",
+    focusedTabId: "tab-other",
+    tabs: [
+      { id: "tab-a", paneId: "p1", panelId: "paseo/agent", params: { agentId: "ag-2" }, locations: ["workspace"], title: "B", modified: false },
+      otherTab,
+    ],
+  };
+  assert.equal(follower.handleHandoff({
+    kind: "midflight_handoff", sourceAgentId: "ag-2", replacementAgentId: "ag-3", workspaceId: "ws-1",
+  }), true);
+  assert.deepEqual(opens[1], {
+    target: { panelId: "paseo/agent", params: { agentId: "ag-3" } },
+    options: { placement: { type: "pane", paneId: "p1" }, intent: "background" },
+  });
+
+  // Archive race: source tab gets pruned just before the handoff event arrives.
+  state = {
+    ...state,
+    focusedPaneId: "p1",
+    focusedTabId: "tab-a",
+    tabs: [
+      { id: "tab-a", paneId: "p1", panelId: "paseo/agent", params: { agentId: "ag-3" }, locations: ["workspace"], title: "C", modified: false },
+      otherTab,
+    ],
+  };
+  const stopTracking = follower.trackVisibleAgent("ws-1", "ag-3");
+  state = {
+    ...state,
+    panes: [
+      { id: "p1", kind: "main", tabIds: [], activeTabId: null },
+      state.panes[1],
+    ],
+    tabs: [otherTab],
+    focusedPaneId: "p2",
+    focusedTabId: "tab-other",
+  };
+  notify();
+  stopTracking();
+  clock += 500;
+  assert.equal(follower.handleHandoff({
+    kind: "midflight_handoff", sourceAgentId: "ag-3", replacementAgentId: "ag-4", workspaceId: "ws-1",
+  }), true);
+  assert.deepEqual(opens[2], {
+    target: { panelId: "paseo/agent", params: { agentId: "ag-4" } },
+    options: { placement: { type: "pane", paneId: "p1" }, intent: "reveal" },
+  });
+
+  // User switched away to another tab while source remained open: never hijack.
+  state = {
+    ...state,
+    panes: [
+      { id: "p1", kind: "main", tabIds: ["tab-4", "tab-5"], activeTabId: "tab-4" },
+      state.panes[1],
+    ],
+    tabs: [
+      { id: "tab-4", paneId: "p1", panelId: "paseo/agent", params: { agentId: "ag-4" }, locations: ["workspace"], title: "D", modified: false },
+      { id: "tab-5", paneId: "p1", panelId: "paseo/agent", params: { agentId: "ag-5" }, locations: ["workspace"], title: "E", modified: false },
+      otherTab,
+    ],
+    focusedPaneId: "p1",
+    focusedTabId: "tab-4",
+  };
+  const stop4 = follower.trackVisibleAgent("ws-1", "ag-4");
+  state = {
+    ...state,
+    panes: [
+      { id: "p1", kind: "main", tabIds: ["tab-4", "tab-5"], activeTabId: "tab-5" },
+      state.panes[1],
+    ],
+    focusedTabId: "tab-5",
+  };
+  notify();
+  stop4();
+  // Even if ag-4 is later pruned, it was not visible when user left it.
+  state = { ...state, tabs: state.tabs.filter(tab => tab.id !== "tab-4") };
+  clock += 100;
+  assert.equal(follower.handleHandoff({
+    kind: "midflight_handoff", sourceAgentId: "ag-4", replacementAgentId: "ag-6", workspaceId: "ws-1",
+  }), false);
+
+  // Expired race window never hijacks either.
+  state = {
+    ...state,
+    panes: [{ id: "p1", kind: "main", tabIds: ["tab-5"], activeTabId: "tab-5" }],
+    tabs: [{ id: "tab-5", paneId: "p1", panelId: "paseo/agent", params: { agentId: "ag-5" }, locations: ["workspace"], title: "E", modified: false }],
+    focusedPaneId: "p1",
+    focusedTabId: "tab-5",
+  };
+  const stop5 = follower.trackVisibleAgent("ws-1", "ag-5");
+  state = { ...state, tabs: [], panes: [{ id: "p1", kind: "main", tabIds: [], activeTabId: null }], focusedTabId: null };
+  notify();
+  stop5();
+  clock += ARCHIVE_RACE_WINDOW_MS + 1;
+  assert.equal(follower.handleHandoff({
+    kind: "midflight_handoff", sourceAgentId: "ag-5", replacementAgentId: "ag-7", workspaceId: "ws-1",
+  }), false);
+  follower.dispose();
+});
+
+test("archiveSupersededSession defaults on, wires direct timeline navigation and clean translations", async () => {
+  const { RouterSettingsSchema } = await import("../shared/settings.js");
+  const { messages } = await import("../client/i18n.js");
+  assert.equal(RouterSettingsSchema.parse({}).archiveSupersededSession, true);
+  assert.equal(RouterSettingsSchema.parse({ archiveSupersededSession: false }).archiveSupersededSession, false);
+  const settings = (await screen("SettingsScreen")).getText();
+  assert.match(settings, /\["archiveSupersededSession", "archiveSupersededSessionHint"\]/);
+  const timeline = (await screen("TimelineNotice")).getText();
+  assert.match(timeline, /\bopenAgentDirect\b/);
+  assert.match(timeline, /\bopenExternalUrl\b/);
+  const clientEntry = await readFile(join(process.cwd(), "index.client.tsx"), "utf8");
+  assert.match(clientEntry, /\bcreateHandoffFollower\b/);
+  assert.match(clientEntry, /\bchangesSubscription\b/);
+  for (const locale of ["en", "ko"] as const) {
+    const { archiveSupersededSession, archiveSupersededSessionHint } = (messages.resources[locale] as typeof messages.resources.en).settings;
+    assert.ok(archiveSupersededSession.trim());
+    assert.ok(archiveSupersededSessionHint.trim());
+    assert.doesNotMatch(archiveSupersededSession, /[—;~]|<\/?(?:del|s)>/u);
+    assert.doesNotMatch(archiveSupersededSessionHint, /[—;~]|<\/?(?:del|s)>/u);
+  }
+});

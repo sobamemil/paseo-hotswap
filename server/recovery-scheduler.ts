@@ -1,5 +1,7 @@
 import type { PaseoAgent, PaseoApi, PaseoWorkspaceAgentCreateOptions } from "@getpaseo/client";
+import type { PluginTurnOutcome } from "@getpaseo/plugin/server";
 import { PARENT_AGENT_ID_LABEL } from "@getpaseo/protocol/agent-labels";
+import type { AgentTimelineItem } from "@getpaseo/protocol/agent-types";
 import type { RouterSettings } from "../shared/settings";
 import {
   candidateKey, canonicalModelKey, resolveFriendlyDisplay, splitCandidateKey,
@@ -7,9 +9,12 @@ import {
 } from "../shared/types";
 import { buildCatalog } from "./catalog";
 import {
-  appendNotice, hasLiveReplacement, NS, readValidatedFailbackContext, safeMetadata, writeFailbackContextFile,
+  appendNotice, createAgentWithImageFallback, extractHandoffImages, hasLiveReplacement, NS,
+  readValidatedFailbackContext, redactSecrets, safeMetadata, writeFailbackContextFile,
   type RoutingServices,
 } from "./handoff";
+import { computeCooldownExpiry, type LimitDetection } from "./limit-detector";
+import { createRecoveryProber, type RecoveryProber } from "./recovery-probe";
 import {
   assessCandidateHealth, isReadOnlyMode, resolveTargetMode, resolveTargetThinking,
 } from "./router-engine";
@@ -20,6 +25,121 @@ const DEFAULT_MAX_TIMER_CHUNK_MILLISECONDS = 24 * 60 * 60 * 1_000;
 const SYSTEM_PROMPT_CACHE_LIMIT = 200;
 const MAX_AGENT_PAGES = 25;
 const RETRY_DELAYS = [15_000, 30_000, 60_000] as const;
+export const AUTO_RESUME_RECENCY_MS = 30 * 60_000;
+export const MAX_FAILBACK_AUTO_RESUMES_PER_TURN = 1;
+export const MAX_FAILBACK_AUTO_RESUMES_TOTAL = 3;
+const MIN_PROBE_RE_COOLDOWN_MS = 60_000;
+const MAX_RAPID_PROBE_RETRIES = 3;
+const FAILBACK_RESUME_PREFIX = "HotSwap restored the higher-priority model for this session.";
+const HANDOFF_CONTINUE_PREFIX = "Continue the interrupted task in this workspace.";
+const AWAITING_USER_RE = /(?:\?|？|말씀해\s*주(?:세요|시면)|알려\s*주(?:세요|시면)|확인해\s*주(?:세요|시면)|입력해\s*주(?:세요|시면)|승인해\s*주(?:세요|시면)|let me know|please confirm|would you like|shall i|waiting for your|reply when ready)[.)\]"'”’\s]*$/i;
+
+export type FailbackResumeReason = "interrupted_turn" | "unanswered_prompt" | "pending_todos";
+export type FailbackResumeSkipReason = "empty" | "stale" | "completed" | "awaiting_user" | "resume_limit";
+export type FailbackResumeDecision =
+  | { shouldResume: true; reason: FailbackResumeReason }
+  | { shouldResume: false; skipReason: FailbackResumeSkipReason };
+
+export function buildFailbackResumePrompt(reason: FailbackResumeReason): string {
+  const detail = reason === "pending_todos"
+    ? "There are unfinished items remaining in the task checklist."
+    : "The previous turn was interrupted before completion.";
+  return [
+    FAILBACK_RESUME_PREFIX,
+    detail,
+    "Review the prior conversation context and existing workspace state, then continue the unfinished work without repeating completed steps.",
+    "If the task is already complete or requires user input, report the current status concisely and stop.",
+  ].join("\n");
+}
+
+function isSyntheticHandoffPrompt(text: string): boolean {
+  const trimmed = text.trim();
+  return trimmed.startsWith(FAILBACK_RESUME_PREFIX) || trimmed.startsWith(HANDOFF_CONTINUE_PREFIX);
+}
+
+function positiveInt(value: unknown): number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value > 0 ? value : 0;
+}
+
+export function evaluateFailbackAutoResume(input: {
+  snapshot: PaseoAgent;
+  timelineItems: readonly AgentTimelineItem[];
+  nowMs: number;
+  lastTurnOutcome?: PluginTurnOutcome;
+  recencyMs?: number;
+}): FailbackResumeDecision {
+  const { snapshot, timelineItems, nowMs, lastTurnOutcome, recencyMs = AUTO_RESUME_RECENCY_MS } = input;
+  const lastUserIdx = timelineItems.findLastIndex(
+    item => item.type === "user_message" && item.text.trim().length > 0,
+  );
+  if (lastUserIdx < 0) {
+    return { shouldResume: false, skipReason: "empty" };
+  }
+  const lastUserItem = timelineItems[lastUserIdx];
+  const lastUserText = lastUserItem.type === "user_message" ? lastUserItem.text : "";
+
+  const metadata = snapshot.metadata ?? {};
+  const priorResumes = positiveInt(metadata[NS + "failbackResumes"]);
+  const priorTotal = positiveInt(metadata[NS + "failbackResumesTotal"]) || priorResumes;
+  const priorUserAt = nonemptyString(metadata[NS + "failbackResumeUserAt"]) ?? null;
+  const currentUserAt = snapshot.lastUserMessageAt ?? null;
+  const sameTurn = priorUserAt !== null && priorUserAt === currentUserAt;
+  if (
+    priorTotal >= MAX_FAILBACK_AUTO_RESUMES_TOTAL ||
+    (sameTurn && priorResumes >= MAX_FAILBACK_AUTO_RESUMES_PER_TURN) ||
+    lastUserText.trim().startsWith(FAILBACK_RESUME_PREFIX) ||
+    (priorTotal > 0 && isSyntheticHandoffPrompt(lastUserText))
+  ) {
+    return { shouldResume: false, skipReason: "resume_limit" };
+  }
+
+  const lastActiveMs = [snapshot.updatedAt, snapshot.lastUserMessageAt]
+    .map(value => (typeof value === "string" ? Date.parse(value) : Number.NaN))
+    .find(Number.isFinite);
+  if (lastActiveMs === undefined || nowMs - lastActiveMs > recencyMs) {
+    return { shouldResume: false, skipReason: "stale" };
+  }
+
+  const tail = timelineItems.slice(lastUserIdx + 1);
+  let lastAssistantIdx = -1;
+  let lastErrorIdx = -1;
+  let lastToolIdx = -1;
+  let lastTodoWithPending = false;
+  for (let i = 0; i < tail.length; i++) {
+    const item = tail[i];
+    if (item.type === "assistant_message" && item.text.trim().length > 0) {
+      lastAssistantIdx = i;
+    } else if (item.type === "error") {
+      lastErrorIdx = i;
+    } else if (item.type === "tool_call") {
+      lastToolIdx = i;
+    } else if (item.type === "todo") {
+      lastTodoWithPending = item.items.some(task => !task.completed);
+    }
+  }
+
+  if (
+    lastTurnOutcome?.kind === "failed" ||
+    snapshot.status === "error" ||
+    Boolean(snapshot.lastError) ||
+    (lastErrorIdx >= 0 && lastErrorIdx > lastAssistantIdx) ||
+    (lastToolIdx >= 0 && lastToolIdx > lastAssistantIdx)
+  ) {
+    return { shouldResume: true, reason: "interrupted_turn" };
+  }
+  if (lastAssistantIdx < 0) {
+    return { shouldResume: true, reason: "unanswered_prompt" };
+  }
+  if (lastTodoWithPending) {
+    const closing = tail[lastAssistantIdx];
+    const closingText = closing?.type === "assistant_message" ? closing.text.trim() : "";
+    if (AWAITING_USER_RE.test(closingText)) {
+      return { shouldResume: false, skipReason: "awaiting_user" };
+    }
+    return { shouldResume: true, reason: "pending_todos" };
+  }
+  return { shouldResume: false, skipReason: "completed" };
+}
 
 interface TrackedReset {
   key: string;
@@ -40,6 +160,7 @@ interface PendingFailbackEntry {
 
 export interface RecoverySchedulerOptions extends RoutingServices {
   getSettings(): Promise<RouterSettings>;
+  recoveryProber?: RecoveryProber;
   systemPrompts?: Map<string, string>;
   now?: () => number;
   bufferMilliseconds?: number;
@@ -52,7 +173,7 @@ export interface RecoveryScheduler {
   recordUsageReset(observation: UsageResetObservation): void;
   clearReset(key: string): void;
   clearAllResets(): void;
-  runPendingFailback(agentId: string, paseo?: PaseoApi): Promise<boolean>;
+  runPendingFailback(agentId: string, paseo?: PaseoApi, lastTurnOutcome?: PluginTurnOutcome): Promise<boolean>;
   cancelPendingFailback(agentId: string): void;
   hasPendingFailback(agentId: string): boolean;
   getNextScheduledAt(): number | null;
@@ -184,6 +305,7 @@ export function createRecoveryScheduler(options: RecoverySchedulerOptions): Reco
     handoffsDir,
   } = options;
   const currentNow = options.now ?? Date.now;
+  const recoveryProber = options.recoveryProber ?? createRecoveryProber({ handoffsDir, now: currentNow });
   const bufferMilliseconds = options.bufferMilliseconds ?? DEFAULT_RESET_BUFFER_MILLISECONDS;
   const maxTimerChunkMilliseconds = options.maxTimerChunkMilliseconds ?? DEFAULT_MAX_TIMER_CHUNK_MILLISECONDS;
 
@@ -191,6 +313,7 @@ export function createRecoveryScheduler(options: RecoverySchedulerOptions): Reco
   const pendingFailbacks = new Map<string, PendingFailbackEntry>();
   const inFlightFailbacks = new Set<string>();
   const keyClearGenerations = new Map<string, number>();
+  const consecutiveProbeLimits = new Map<string, number>();
   let clearAllGeneration = 0;
   const runtime: SchedulerRuntimeState = {
     paseo: null,
@@ -339,6 +462,8 @@ export function createRecoveryScheduler(options: RecoverySchedulerOptions): Reco
     keyClearGenerations.set(normalized, (keyClearGenerations.get(normalized) ?? 0) + 1);
     trackedResets.delete("cooldown:" + normalized);
     trackedResets.delete("usage:" + normalized);
+    consecutiveProbeLimits.delete(normalized);
+    recoveryProber.invalidate(normalized);
     for (const [agentId, pending] of pendingFailbacks) {
       if (pending.resetKey === normalized) pendingFailbacks.delete(agentId);
     }
@@ -349,7 +474,55 @@ export function createRecoveryScheduler(options: RecoverySchedulerOptions): Reco
     clearAllGeneration++;
     trackedResets.clear();
     pendingFailbacks.clear();
+    consecutiveProbeLimits.clear();
+    recoveryProber.clearAll();
     clearScheduledTimer();
+  }
+
+  async function recordProbeLimitCooldown(params: {
+    canonicalKey: string;
+    provider: string;
+    model: string;
+    tierId: string | null;
+    detection: LimitDetection;
+    settings: RouterSettings;
+    nowMs: number;
+  }): Promise<void> {
+    const { canonicalKey, provider, model, tierId, detection, settings, nowMs } = params;
+    const normalizedCanonical = normalizeCandidateKey(canonicalKey);
+    const failures = (consecutiveProbeLimits.get(normalizedCanonical) ?? 0) + 1;
+    consecutiveProbeLimits.set(normalizedCanonical, failures);
+    const observedAt = new Date(nowMs);
+    const baseExpiryMs = computeCooldownExpiry(detection, settings, observedAt).getTime();
+    const backoffFloorMs = failures === 1
+      ? nowMs + MIN_PROBE_RE_COOLDOWN_MS
+      : failures === 2
+        ? nowMs + 5 * 60_000
+        : nowMs + Math.min(settings.defaultRateLimitCooldownMin * (2 ** (failures - 3)), 60) * 60_000;
+    const expiresAtMs = Math.max(baseExpiryMs, backoffFloorMs);
+    const explicitResetMs = detection.resetAt && detection.resetAt.getTime() > nowMs
+      ? detection.resetAt.getTime()
+      : null;
+    // Stop auto-probing a pool that repeatedly returns short resets and still fails.
+    const resetKnown = explicitResetMs !== null && (failures <= MAX_RAPID_PROBE_RETRIES || explicitResetMs >= backoffFloorMs);
+    const cooldown = await store.setCooldown({
+      provider,
+      model,
+      reason: detection.reason,
+      detail: redactSecrets(detection.detail),
+      now: observedAt,
+      expiresAt: new Date(expiresAtMs),
+      resetKnown,
+    });
+    await store.recordEvent({
+      kind: "cooldown_recorded",
+      tierId,
+      fromKey: cooldown.key,
+      toKey: null,
+      agentId: null,
+      replacementAgentId: null,
+      reason: detection.reason,
+    });
   }
 
   async function scanInitialUsageResets(paseo: PaseoApi): Promise<void> {
@@ -435,6 +608,32 @@ export function createRecoveryScheduler(options: RecoverySchedulerOptions): Reco
       if (health.status !== "healthy") {
         continue;
       }
+      if (health.remainingPct === null) {
+        const probeOutcome = await recoveryProber.probe({
+          paseo,
+          settings,
+          catalog,
+          provider: candidate.provider,
+          model: candidate.model,
+        });
+        const canonical = normalizeCandidateKey(canonicalModelKey(catalog, candidate.provider, candidate.model));
+        if (probeOutcome.kind === "limited") {
+          await recordProbeLimitCooldown({
+            canonicalKey: canonical,
+            provider: candidate.provider,
+            model: candidate.model,
+            tierId: tier.id,
+            detection: probeOutcome.detection,
+            settings,
+            nowMs: currentNow(),
+          }).catch(() => undefined);
+          continue;
+        }
+        if (probeOutcome.kind !== "healthy") {
+          continue;
+        }
+        consecutiveProbeLimits.delete(canonical);
+      }
       return {
         candidate,
         modeId,
@@ -452,6 +651,7 @@ export function createRecoveryScheduler(options: RecoverySchedulerOptions): Reco
     agentId: string,
     resetKey: string,
     isStillValid?: () => boolean,
+    lastTurnOutcome?: PluginTurnOutcome,
   ): Promise<boolean> {
     if (runtime.disposed || inFlightFailbacks.has(agentId) || (isStillValid && !isStillValid())) {
       return false;
@@ -461,7 +661,7 @@ export function createRecoveryScheduler(options: RecoverySchedulerOptions): Reco
     try {
       const source = paseo.agents.ref(agentId);
       const snapshot = (await source.refresh().catch(() => null))?.agent;
-      if (!snapshot || snapshot.archivedAt || snapshot.internal || snapshot.status === "closed") {
+      if (!snapshot || snapshot.archivedAt || snapshot.internal || snapshot.status === "closed" || snapshot.metadata?.[NS + "probe"] === true) {
         return false;
       }
       if (isStillValid && !isStillValid()) {
@@ -566,6 +766,22 @@ export function createRecoveryScheduler(options: RecoverySchedulerOptions): Reco
       const relayParentId = typeof latestMetadata[NS + "relayParentId"] === "string" && latestMetadata[NS + "relayParentId"]
         ? latestMetadata[NS + "relayParentId"]
         : undefined;
+      const resumeDecision = evaluateFailbackAutoResume({
+        snapshot: latest,
+        timelineItems,
+        nowMs: currentNow(),
+        lastTurnOutcome,
+      });
+      const images = resumeDecision.shouldResume
+        ? await extractHandoffImages(timelineItems, { allowedDirs: options.allowedImageDirs })
+        : [];
+      const priorResumes = positiveInt(latestMetadata[NS + "failbackResumes"]);
+      const priorTotal = positiveInt(latestMetadata[NS + "failbackResumesTotal"]) || priorResumes;
+      const priorUserAt = nonemptyString(latestMetadata[NS + "failbackResumeUserAt"]) ?? null;
+      const currentUserAt = latest.lastUserMessageAt ?? null;
+      const sameResumeTurn = priorUserAt !== null && priorUserAt === currentUserAt;
+      const nextResumes = resumeDecision.shouldResume ? (sameResumeTurn ? priorResumes + 1 : 1) : priorResumes;
+      const nextTotal = resumeDecision.shouldResume ? priorTotal + 1 : priorTotal;
       const createOptions: PaseoWorkspaceAgentCreateOptions = {
         config: {
           provider: selected.candidate.provider + "/" + selected.candidate.model,
@@ -576,6 +792,8 @@ export function createRecoveryScheduler(options: RecoverySchedulerOptions): Reco
         ...(latest.title ? { title: latest.title } : {}),
         ...(parentAgentId ? { parent: parentAgentId } : {}),
         ...(latest.background !== undefined ? { background: latest.background } : {}),
+        ...(resumeDecision.shouldResume ? { prompt: buildFailbackResumePrompt(resumeDecision.reason) } : {}),
+        ...(images.length ? { images } : {}),
         metadata: {
           ...safeMetadata(latestMetadata),
           [NS + "pinned"]: true,
@@ -584,6 +802,12 @@ export function createRecoveryScheduler(options: RecoverySchedulerOptions): Reco
           [NS + "tierId"]: tier.id,
           [NS + "routedFrom"]: fromKey,
           [NS + "routedTo"]: toKey,
+          ...(nextTotal > 0 ? { [NS + "failbackResumesTotal"]: nextTotal } : {}),
+          ...(resumeDecision.shouldResume ? {
+            [NS + "failbackResumes"]: nextResumes,
+            [NS + "failbackResumeUserAt"]: currentUserAt,
+            [NS + "failbackAutoResumed"]: true,
+          } : {}),
           ...(relayOriginAgentId ? { [NS + "relayOriginAgentId"]: relayOriginAgentId } : {}),
           ...(relayParentId ? { [NS + "relayParentId"]: relayParentId } : {}),
         },
@@ -595,9 +819,7 @@ export function createRecoveryScheduler(options: RecoverySchedulerOptions): Reco
         (parentAgentId && !freshSettings.failoverSubagents) ||
         JSON.stringify(freshSettings.tiers.find(item => item.id === tier.id)) !== JSON.stringify(tier) ||
         store.isCoolingDown(selected.candidate.provider, selected.candidate.model)) return false;
-      const created = latest.workspaceId
-        ? await paseo.workspaces.ref(latest.workspaceId).agents.create(createOptions)
-        : await paseo.agents.create({ ...createOptions, cwd: latest.cwd });
+      const created = await createAgentWithImageFallback(paseo, latest.workspaceId, latest.cwd, createOptions);
       unclaimedPaths.length = 0;
       const restoredAgentId = created.id;
       if (cachedSystemPrompt && systemPrompts) {
@@ -646,6 +868,13 @@ export function createRecoveryScheduler(options: RecoverySchedulerOptions): Reco
           open: { type: "agent", agentId: restoredAgentId },
         })),
       ]);
+      store.emitHandoff({
+        kind: "priority_failback",
+        sourceAgentId: agentId,
+        replacementAgentId: restoredAgentId,
+        workspaceId: latest.workspaceId ?? null,
+        autoResumed: resumeDecision.shouldResume,
+      });
       return true;
     } finally {
       inFlightFailbacks.delete(agentId);
@@ -691,8 +920,12 @@ export function createRecoveryScheduler(options: RecoverySchedulerOptions): Reco
       const catalog = await buildCatalog(paseo, healthProber, { forceRefresh: true });
 
       interface RecoveryRecord {
+        canonicalKey: string;
+        provider: string;
+        model: string;
         tierId: string | null;
         toKey: string;
+        needsLiveProbe: boolean;
         entries: TrackedReset[];
         tierIndices: Array<{ tierId: string; index: number }>;
       }
@@ -704,7 +937,10 @@ export function createRecoveryScheduler(options: RecoverySchedulerOptions): Reco
         const dueCanonical = canonicalModelKey(catalog, due.provider, due.model);
         let matchedAnyTier = false;
         let healthyCandidateKey: string | null = null;
+        let healthyProvider = due.provider;
+        let healthyModel = due.model;
         let firstHealthyTierId: string | null = null;
+        let sawVerifiedQuota = false;
         const tierIndices: Array<{ tierId: string; index: number }> = [];
 
         for (const tier of settings.tiers) {
@@ -728,8 +964,13 @@ export function createRecoveryScheduler(options: RecoverySchedulerOptions): Reco
               continue;
             }
             if (health.status !== "healthy") continue;
+            if (health.remainingPct !== null) {
+              sawVerifiedQuota = true;
+            }
             if (!healthyCandidateKey) {
               healthyCandidateKey = candidateKey(candidate.provider, candidate.model);
+              healthyProvider = candidate.provider;
+              healthyModel = candidate.model;
               firstHealthyTierId = tier.id;
             }
             tierIndices.push({ tierId: tier.id, index });
@@ -755,6 +996,9 @@ export function createRecoveryScheduler(options: RecoverySchedulerOptions): Reco
           if (health.unverified || (due.source === "usage" && health.status === "healthy" && health.remainingPct === null)) {
             unverified.add(due);
           } else if (health.status === "healthy") {
+            if (health.remainingPct !== null) {
+              sawVerifiedQuota = true;
+            }
             healthyCandidateKey = candidateKey(due.provider, due.model);
           }
         }
@@ -765,10 +1009,15 @@ export function createRecoveryScheduler(options: RecoverySchedulerOptions): Reco
           if (existing) {
             existing.entries.push(due);
             existing.tierIndices.push(...tierIndices);
+            if (sawVerifiedQuota) existing.needsLiveProbe = false;
           } else {
             recoveries.set(dueCanonical, {
+              canonicalKey: dueCanonical,
+              provider: healthyProvider,
+              model: healthyModel,
               tierId: firstHealthyTierId,
               toKey: healthyCandidateKey,
+              needsLiveProbe: !sawVerifiedQuota,
               entries: [due],
               tierIndices,
             });
@@ -793,6 +1042,47 @@ export function createRecoveryScheduler(options: RecoverySchedulerOptions): Reco
         return result;
       };
 
+      const hasWaitingCandidateAgent = async (recovery: RecoveryRecord, listed: readonly PaseoAgent[]): Promise<boolean> => {
+        if (!settings.autoFailbackEnabled || recovery.tierIndices.length === 0) return false;
+        const tierMin = new Map<string, number>();
+        for (const { tierId, index } of recovery.tierIndices) {
+          const prev = tierMin.get(tierId);
+          if (prev === undefined || index < prev) tierMin.set(tierId, index);
+        }
+        for (const candidate of listed) {
+          if (candidate.archivedAt || candidate.internal || candidate.status === "closed") continue;
+          if (candidate.metadata?.[NS + "probe"] === true) continue;
+          if (Boolean(candidate.background) && !settings.failoverBackgroundAgents) continue;
+          if (extractParentAgentId(candidate) && !settings.failoverSubagents) continue;
+          if (!candidate.provider) continue;
+          const model = resolveAgentModel(candidate, catalog);
+          if (!model) continue;
+          const currentCanonical = canonicalModelKey(catalog, candidate.provider, model);
+          const meta = candidate.metadata ?? {};
+          const explicitTierId = nonemptyString(meta[NS + "tierId"]);
+          for (const [tierId, recoveredIndex] of tierMin) {
+            if (explicitTierId && explicitTierId !== tierId) continue;
+            const tier = settings.tiers.find(item => item.id === tierId);
+            if (!tier) continue;
+            const directIndex = tier.candidates.findIndex(
+              item => canonicalModelKey(catalog, item.provider, item.model) === currentCanonical,
+            );
+            const currentIndex = directIndex >= 0
+              ? directIndex
+              : (explicitTierId === tier.id && isModelInFallbackChain(settings.tiers, tier, currentCanonical, catalog)
+                ? tier.candidates.length
+                : -1);
+            if (currentIndex <= recoveredIndex) continue;
+            if (!explicitTierId && !["routedFrom", "handoffFrom", "failbackFrom"].some(
+              field => nonemptyString(meta[NS + field]),
+            )) continue;
+            if (await isSupersededByActiveAgent(paseo, candidate)) break;
+            return true;
+          }
+        }
+        return false;
+      };
+
       // Read every page before emitting events so a retry cannot duplicate a partial scan.
       let agents: PaseoAgent[] = [];
       if (settings.autoFailbackEnabled && activeTierMinRecoveries().size > 0) {
@@ -800,6 +1090,59 @@ export function createRecoveryScheduler(options: RecoverySchedulerOptions): Reco
           agents = await listRecoveryAgents(paseo, settings.failoverBackgroundAgents);
         } catch {
           return;
+        }
+      }
+      if (runtime.disposed) return;
+
+      // Models without Paseo Usage API telemetry must pass a live ping probe before failback.
+      for (const [canonicalKey, recovery] of [...recoveries.entries()]) {
+        if (runtime.disposed) return;
+        if (!recovery.needsLiveProbe) continue;
+        const activeEntries = recovery.entries.filter(isActiveResetEntry);
+        if (activeEntries.length === 0) {
+          recoveries.delete(canonicalKey);
+          continue;
+        }
+        if (!(await hasWaitingCandidateAgent(recovery, agents))) {
+          // Do not burn a live probe or emit an unconfirmed recovery when no chat is waiting.
+          recoveries.delete(canonicalKey);
+          for (const entry of activeEntries) completedEntries.add(entry);
+          continue;
+        }
+        const probeOutcome = await recoveryProber.probe({
+          paseo,
+          settings,
+          catalog,
+          provider: recovery.provider,
+          model: recovery.model,
+          forceRefresh: true,
+        });
+        if (runtime.disposed) return;
+        const stillActive = recovery.entries.filter(isActiveResetEntry);
+        if (stillActive.length === 0) {
+          recoveries.delete(canonicalKey);
+          continue;
+        }
+        if (probeOutcome.kind === "healthy") {
+          consecutiveProbeLimits.delete(normalizeCandidateKey(canonicalKey));
+          continue;
+        }
+        recoveries.delete(canonicalKey);
+        if (probeOutcome.kind === "limited") {
+          await recordProbeLimitCooldown({
+            canonicalKey,
+            provider: recovery.provider,
+            model: recovery.model,
+            tierId: recovery.tierId,
+            detection: probeOutcome.detection,
+            settings,
+            nowMs: currentNow(),
+          }).catch(() => undefined);
+          for (const entry of stillActive) completedEntries.add(entry);
+        } else if (probeOutcome.retryable) {
+          for (const entry of stillActive) unverified.add(entry);
+        } else {
+          for (const entry of stillActive) completedEntries.add(entry);
         }
       }
       if (runtime.disposed) return;
@@ -836,11 +1179,11 @@ export function createRecoveryScheduler(options: RecoverySchedulerOptions): Reco
       for (const listedAgent of agents) {
         if (runtime.disposed) break;
         if (activeTierMinRecoveries().size === 0) break;
-        if (listedAgent.archivedAt || listedAgent.internal || inFlightFailbacks.has(listedAgent.id)) {
+        if (listedAgent.archivedAt || listedAgent.internal || listedAgent.metadata?.[NS + "probe"] === true || inFlightFailbacks.has(listedAgent.id)) {
           continue;
         }
         const snapshot = (await paseo.agents.ref(listedAgent.id).refresh().catch(() => null))?.agent ?? listedAgent;
-        if (snapshot.archivedAt || snapshot.internal || snapshot.status === "closed") {
+        if (snapshot.archivedAt || snapshot.internal || snapshot.status === "closed" || snapshot.metadata?.[NS + "probe"] === true) {
           continue;
         }
         if (Boolean(snapshot.background) && !settings.failoverBackgroundAgents) {
@@ -937,7 +1280,11 @@ export function createRecoveryScheduler(options: RecoverySchedulerOptions): Reco
     }
   }
 
-  async function runPendingFailback(agentId: string, providedPaseo?: PaseoApi): Promise<boolean> {
+  async function runPendingFailback(
+    agentId: string,
+    providedPaseo?: PaseoApi,
+    lastTurnOutcome?: PluginTurnOutcome,
+  ): Promise<boolean> {
     if (providedPaseo) {
       runtime.paseo = providedPaseo;
     }
@@ -961,7 +1308,7 @@ export function createRecoveryScheduler(options: RecoverySchedulerOptions): Reco
       return false;
     }
     const catalog = await buildCatalog(paseo, healthProber);
-    return performAgentFailback(paseo, settings, catalog, tier, agentId, pending.resetKey, isStillValid);
+    return performAgentFailback(paseo, settings, catalog, tier, agentId, pending.resetKey, isStillValid, lastTurnOutcome);
   }
 
   const unsubscribeStore = store.onChange(() => {
@@ -1021,6 +1368,8 @@ export function createRecoveryScheduler(options: RecoverySchedulerOptions): Reco
       trackedResets.clear();
       pendingFailbacks.clear();
       inFlightFailbacks.clear();
+      consecutiveProbeLimits.clear();
+      recoveryProber.clearAll();
       runtime.paseo = null;
     },
   };

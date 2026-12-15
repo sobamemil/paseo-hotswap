@@ -1,7 +1,11 @@
 import { Pressable, Text, View } from "react-native";
-import { useTranslation, type PluginHostProps, type PluginOpenScreenInput, type PluginTimelineItemProps } from "@getpaseo/plugin/client";
+import {
+  openExternalUrl, useAgent, useTranslation,
+  type PluginHostProps, type PluginOpenScreenInput, type PluginTimelineItemProps, type PluginWorkspaceLayout,
+} from "@getpaseo/plugin/client";
 import { Icon, ProviderIcon } from "@getpaseo/plugin/client/ui";
 import { resolveFriendlyKey, splitCandidateKey, type CatalogProvider, type TimelineNoticeData } from "../shared/types";
+import { openAgentDirect } from "./agent-navigation";
 import { useCatalog } from "./RouterPill";
 import { friendlyReason, messages } from "./i18n";
 
@@ -28,11 +32,15 @@ export function RouteLine({ from, to, providers, colors, compact }: {
   );
 }
 
-type NoticeProps = PluginTimelineItemProps<TimelineNoticeData> & { openScreen(input: PluginOpenScreenInput): void };
+type NoticeProps = PluginTimelineItemProps<TimelineNoticeData> & {
+  openScreen(input: PluginOpenScreenInput): void;
+  workspaceLayout?: (workspaceId: string) => PluginWorkspaceLayout;
+};
 
-export function TimelineNotice({ theme, layout, host, item, openScreen }: NoticeProps) {
+export function TimelineNotice({ agentId, theme, layout, host, item, openScreen, workspaceLayout }: NoticeProps) {
   const { t } = useTranslation(messages);
   const providers = useCatalog(host.id).data?.providers ?? [];
+  const sourceWorkspaceId = useAgent(agentId, agent => agent?.workspaceId ?? null);
   const { colors } = theme;
   const { kind, fromKey, toKey, tierName, reason, replacementAgentId } = item.data;
   const exhausted = kind === "exhausted" || kind === "midflight_exhausted";
@@ -56,7 +64,16 @@ export function TimelineNotice({ theme, layout, host, item, openScreen }: Notice
         <View style={{ flex: 1, minWidth: 16, height: 1, backgroundColor: colors.border, opacity: 0.7 }} />
         {!!replacementAgentId && (
           <Pressable accessibilityRole="button" accessibilityLabel={t("timeline.open")} hitSlop={8}
-            onPress={() => openScreen({ screenId: "status", params: { agentId: replacementAgentId } })}
+            onPress={() => {
+              void openAgentDirect({
+                hostId: host.id,
+                agentId: replacementAgentId,
+                workspaceId: sourceWorkspaceId,
+                openExternalUrl,
+                workspaceLayout,
+                openScreen,
+              });
+            }}
             style={({ pressed }) => ({
               flexDirection: "row", alignItems: "center", gap: 4, opacity: pressed ? 0.7 : 1,
               paddingHorizontal: 9, paddingVertical: 3, borderRadius: 999,

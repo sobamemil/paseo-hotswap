@@ -84,8 +84,20 @@ export const testRouteRpc = defineRpc({
   output: TestRouteResultSchema,
 });
 
+export const HandoffSignalSchema = z.object({
+  kind: z.enum(["midflight_handoff", "priority_failback"]),
+  sourceAgentId: z.string().min(1),
+  replacementAgentId: z.string().min(1),
+  workspaceId: z.string().nullable(),
+  autoResumed: z.boolean().optional(),
+});
+export type HandoffSignal = z.infer<typeof HandoffSignalSchema>;
+
 export const changesSubscription = defineSubscription({
   name: "router.changes",
   input: z.object({}),
-  event: z.object({ revision: z.number().int() }),
+  event: z.object({
+    revision: z.number().int(),
+    handoff: HandoffSignalSchema.optional(),
+  }),
 });

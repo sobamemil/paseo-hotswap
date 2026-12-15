@@ -9,6 +9,7 @@ export const RouterSettingsSchema = z.object({
   enabled: z.boolean().default(true),
   preflightEnabled: z.boolean().default(true),
   midflightFailoverEnabled: z.boolean().default(true),
+  archiveSupersededSession: z.boolean().default(true),
   autoFailbackEnabled: z.boolean().default(true),
   alwaysShowActiveModel: z.boolean().default(true),
   failoverSubagents: z.boolean().default(false),

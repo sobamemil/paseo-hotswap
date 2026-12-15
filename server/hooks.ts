@@ -85,7 +85,7 @@ export function registerHooks(server: Pick<PluginServerContext, "addHook">, serv
   }
 
   async function before(request: BeforeCreate, paseo: PaseoApi, signal: AbortSignal) {
-    if (disposed || signal.aborted || request.config.internal) return;
+    if (disposed || signal.aborted || request.config.internal || request.metadata?.[NS + "probe"] === true) return;
     // Carry an opaque lookup ID, never the prompt itself, in agent metadata.
     let cached: BeforeCreate | undefined;
     if (request.config.systemPrompt?.trim()) {
@@ -119,6 +119,7 @@ export function registerHooks(server: Pick<PluginServerContext, "addHook">, serv
       }
       const metadata = { ...(cached ?? request).metadata, [NS + "routedFrom"]: fromKey, [NS + "routedTo"]: toKey,
         [NS + "visited"]: [fromKey, toKey], [NS + "tierId"]: result.originalTierId ?? details.tierId,
+        ...(tier?.name ? { [NS + "tierName"]: tier.name } : {}),
         [NS + "reason"]: details.reason };
       background(() => store.recordEvent({ ...details, kind: "preflight_reroute", toKey }));
       return { ...request, config, metadata };
@@ -205,6 +206,7 @@ export function registerHooks(server: Pick<PluginServerContext, "addHook">, serv
         || defaultModel(await buildCatalog(paseo, healthProber, { cwd: snapshot?.cwd }), provider);
       if (!model) return;
       recovery?.cancelPendingFailback(agent.id);
+      services.recoveryProber?.invalidate(candidateKey(provider, model));
       const cooldown = await store.setCooldown({ provider, model, now, reason: failure.reason,
         resetKnown: failure.resetAt !== null && failure.resetAt > now,
         detail: redactSecrets(failure.detail), expiresAt: computeCooldownExpiry(failure, settings, now) });
@@ -265,6 +267,7 @@ export function registerHooks(server: Pick<PluginServerContext, "addHook">, serv
     server.addHook("agent.create.after", async ({ agent }, { paseo }) => {
       recovery?.attachPaseo(paseo);
       const metadata = agent.metadata;
+      if (metadata[NS + "probe"] === true) return;
       const id = metadata[NS + "pendingId"];
       if (typeof id === "string") {
         const row = pending.get(id);
@@ -274,9 +277,11 @@ export function registerHooks(server: Pick<PluginServerContext, "addHook">, serv
       const fromKey = metadata[NS + "routedFrom"];
       const toKey = metadata[NS + "routedTo"];
       const reason = metadata[NS + "reason"];
+      const tierName = metadata[NS + "tierName"];
       if (typeof fromKey === "string" && !metadata[NS + "failbackFrom"]) {
         background(() => appendNotice(paseo, agent.id, {
-          fromKey, toKey: typeof toKey === "string" ? toKey : null, tierName: null,
+          fromKey, toKey: typeof toKey === "string" ? toKey : null,
+          tierName: typeof tierName === "string" && tierName.trim() ? tierName : null,
           at: new Date().toISOString(), replacementAgentId: null,
           kind: metadata[NS + "handoffFrom"] ? "midflight_handoff" : "preflight_reroute",
           reason: typeof reason === "string" ? redactSecrets(reason) : "Continued on an available model",
@@ -285,6 +290,7 @@ export function registerHooks(server: Pick<PluginServerContext, "addHook">, serv
     }),
     server.addHook("agent.turn.after", async (event, { paseo }) => {
       recovery?.attachPaseo(paseo);
+      if (event.agent.metadata[NS + "probe"] === true) return;
       if (event.outcome.kind === "canceled") {
         recovery?.cancelPendingFailback(event.agent.id);
         return;
@@ -292,7 +298,7 @@ export function registerHooks(server: Pick<PluginServerContext, "addHook">, serv
       background(async () => {
         await afterTurn(event, paseo);
         if (!disposed && recovery?.hasPendingFailback(event.agent.id)) {
-          await recovery.runPendingFailback(event.agent.id, paseo);
+          await recovery.runPendingFailback(event.agent.id, paseo, event.outcome);
         }
       });
     }),

@@ -11,6 +11,7 @@ import { createCooldownStore } from "./server/cooldown-store";
 import { pruneHandoffs, redactSecrets } from "./server/handoff";
 import { createHealthProber } from "./server/health-probe";
 import { registerHooks } from "./server/hooks";
+import { createRecoveryProber } from "./server/recovery-probe";
 import { createRecoveryScheduler } from "./server/recovery-scheduler";
 import { evaluateAllTiersHealth, evaluateRoute } from "./server/router-engine";
 import { suggestStarterTiers } from "./server/tier-suggester";
@@ -21,7 +22,8 @@ export default function contribute(server: PluginServerContext) {
   const store = createCooldownStore();
   const usageReader = createUsageReader();
   const healthProber = createHealthProber();
-  const services = { store, usageReader, healthProber };
+  const recoveryProber = createRecoveryProber();
+  const services = { store, usageReader, healthProber, recoveryProber };
   const loaded = store.load();
   // Keep plugin startup synchronous. Hooks fail open if state could not be loaded.
   void loaded.catch(() => undefined);
@@ -39,6 +41,7 @@ export default function contribute(server: PluginServerContext) {
   const unsubscribe = preferences.subscribe(() => {
     healthProber.invalidate();
     usageReader.invalidate();
+    recoveryProber.clearAll();
     recovery.sync();
   });
 
@@ -117,9 +120,13 @@ export default function contribute(server: PluginServerContext) {
   });
   server.handle(changesSubscription, (_input, { push, signal }) => {
     if (signal.aborted) return;
-    const off = store.onChange(revision => { void push({ revision }).catch(() => undefined); });
+    const offChange = store.onChange(revision => { void push({ revision }).catch(() => undefined); });
+    const offHandoff = store.onHandoff(handoff => {
+      void push({ revision: store.getRevision(), handoff }).catch(() => undefined);
+    });
     const disconnect = () => {
-      off();
+      offChange();
+      offHandoff();
       listeners.delete(disconnect);
       signal.removeEventListener("abort", disconnect);
     };

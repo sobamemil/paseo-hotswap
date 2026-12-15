@@ -51,11 +51,12 @@ export function parseResetTimestamp(text: string, observedAt: Date): Date | null
   if (iso && Number.isFinite(Date.parse(iso[0]))) return new Date(iso[0]);
   const epoch = text.match(/\|\s*(\d{13}|\d{10})\b/);
   if (epoch) return new Date(Number(epoch[1]) * (epoch[1].length === 10 ? 1000 : 1));
-  const relative = text.match(/\b(?:in|after|retry-after:?)\s+((?:\d+(?:\.\d+)?\s*(?:days?|d|hours?|hrs?|h|minutes?|mins?|m|seconds?|secs?|s)\b[,\s]*)+)/i);
+  const relative = text.match(/\b(?:in|after|retry-after:?)\s+((?:\d+(?:\.\d+)?\s*(?:days?|hours?|hrs?|minutes?|mins?|seconds?|secs?|[dhms])(?![a-z])[,\s]*)+)/i);
   if (relative) {
     let ms = 0;
-    for (const part of relative[1].toLowerCase().matchAll(/(\d+(?:\.\d+)?)\s*([dhms])/g)) {
-      const factor = { d: 86400, h: 3600, m: 60, s: 1 }[part[2]];
+    for (const part of relative[1].toLowerCase().matchAll(/(\d+(?:\.\d+)?)\s*(?:days?|hours?|hrs?|minutes?|mins?|seconds?|secs?|[dhms])(?![a-z])/g)) {
+      const unit = part[0].slice(part[1].length).trim()[0];
+      const factor = { d: 86400, h: 3600, m: 60, s: 1 }[unit];
       if (factor) ms += Number(part[1]) * factor * 1000;
     }
     const reset = new Date(observedAt.getTime() + ms);
@@ -70,7 +71,7 @@ const patterns: [LimitReason, RegExp][] = [
   ["monthly_allowance", /\b(?:monthly\b.{0,120}\b(?:allowance|quota|limit)|reached your monthly)\b/i],
   ["weekly_limit", /\bweekly (?:usage )?(?:limit|quota)\b/i],
   ["spend_cap", /\b(?:spend(?:ing)? (?:cap|limit)|budget (?:reached|exceeded|exhausted)|out of (?:usage )?credits|credit balance|insufficient quota|payment required)\b/i],
-  ["quota_exhausted", /\b(?:quota (?:has been )?(?:reached|exceeded|exhausted)|resource exhausted|usage limit (?:reached|exceeded)|(?:5|five) ?(?:hours?|h) (?:usage )?limit|you(?:['’]?ve| have)? (?:hit|reached) your (?:usage |session |daily |5 hour |five hour )?limit)\b/i],
+  ["quota_exhausted", /\b(?:quota (?:has been )?(?:reached|exceeded|exhausted)|exceeded (?:your )?(?:current |daily |monthly )?quota|resource exhausted|usage limit (?:reached|exceeded)|(?:5|five) ?(?:hours?|h) (?:usage )?limit|you(?:['’]?ve| have)? (?:hit|reached) your (?:usage |session |daily |5 hour |five hour )?limit)\b/i],
   ["rate_limit", /\b(?:rate limit(?:ed|ing)?|too many requests|429)\b/i],
   ["provider_overload", /\b(?:overloaded|529|503|service unavailable|temporarily unavailable|(?:at |over )?capacity)\b/i],
   ["provider_unreachable", /\b(?:ECONNREFUSED|ENOTFOUND|ETIMEDOUT|socket hang up|unresponsive acp process|failed to connect)\b/i],

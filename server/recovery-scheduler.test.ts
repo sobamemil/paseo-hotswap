@@ -7,7 +7,9 @@ import { RouterSettingsSchema } from "../shared/settings";
 import { CatalogProviderSchema } from "../shared/types";
 import { createCooldownStore } from "./cooldown-store";
 import { NS, readValidatedFailbackContext, writeFailbackContextFile } from "./handoff";
-import { createRecoveryScheduler } from "./recovery-scheduler";
+import {
+  AUTO_RESUME_RECENCY_MS, createRecoveryScheduler, evaluateFailbackAutoResume,
+} from "./recovery-scheduler";
 import { createUsageReader, type UsageResetObserver } from "./usage-reader";
 
 async function fixture(t: TestContext) {
@@ -76,7 +78,10 @@ async function fixture(t: TestContext) {
         refetch: async () => {
           controls.onRead();
           if (controls.noticesOnly) return { entries: [{ item: { type: "plugin", kind: "priority_failback" } }] };
-          return { entries: [{ item: { type: "user_message", text: "find the diagram" } }] };
+          return { entries: [
+            { item: { type: "user_message", text: "find the diagram" } },
+            { item: { type: "assistant_message", text: "Found the diagram." } },
+          ] };
         },
         append: async (item: { data: { kind: string } }) => { notices.push(item.data.kind); },
       },
@@ -480,5 +485,530 @@ test("inherited context stays within 64 KB across turns and ignores oversized in
     assert.equal(value.includes("previous: "), !oversized);
     assert.ok(Buffer.byteLength(value) <= 64 * 1024);
     assert.ok(!value.includes("�"));
+  }
+});
+
+
+test("usage-unsupported model must probe before failback and re-cooldown when still limited", async t => {
+  const f = await fixture(t);
+  let probeCalls = 0;
+  // Simulate a provider like opencode::aistudio2api that reports no Usage API percentage.
+  const usageUnsupportedApi = {
+    agents: {
+      list: async () => ({ entries: [{ agent: f.snapshot }], pageInfo: { nextCursor: null } }),
+      ref: () => ({
+        refresh: async () => ({ agent: f.snapshot }),
+        timeline: {
+          refetch: async () => ({ entries: [
+            { item: { type: "user_message", text: "continue task" } },
+            { item: { type: "assistant_message", text: "Done." } },
+          ] }),
+          append: async () => {},
+        },
+        setMetadata: async () => {},
+      }),
+      create: async (opts: PaseoWorkspaceAgentCreateOptions) => {
+        if (opts.metadata?.[NS + "probe"]) {
+          probeCalls++;
+          return {
+            id: "probe-1",
+            waitForFinish: async () => ({
+              status: "error" as const,
+              final: null,
+              error: "Quota exceeded. Please retry in 19h51m49s.",
+              lastMessage: null,
+            }),
+            timeline: { refetch: async () => ({ entries: [] }) },
+            archive: async () => ({ archivedAt: new Date(f.clock.now).toISOString() }),
+          };
+        }
+        f.created.push(opts);
+        return { id: "restored" };
+      },
+    },
+  } as unknown as PaseoApi;
+
+  const dir = await mkdtemp(join(process.cwd(), ".hotswap-probe-repro-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const store = createCooldownStore({ stateDir: dir });
+  const scheduler = createRecoveryScheduler({
+    store,
+    handoffsDir: join(dir, "handoffs"),
+    getSettings: async () => f.settings,
+    now: () => f.clock.now,
+    bufferMilliseconds: 100,
+    healthProber: {
+      invalidate() {},
+      getCatalogProviders: async () => f.settings.tiers[0].candidates.map(c => CatalogProviderSchema.parse({
+        id: c.provider, label: c.provider, status: "available", models: [{ id: c.model, label: c.model }],
+        modes: [{ id: "plan", label: "Read", permissionTier: "safe" }],
+      })),
+      check: async () => ({ healthy: true, status: "healthy", detail: "Available" }),
+    },
+    usageReader: {
+      invalidate() {},
+      assess: async () => ({ exhausted: false, remainingPct: null, resetsAt: null, detail: "Usage unknown" }),
+    },
+    notifications: { send: async () => ({ status: "sent", notificationId: "n1" }) },
+  });
+  t.after(() => scheduler.dispose());
+  scheduler.attachPaseo(usageUnsupportedApi);
+  await store.setCooldown({
+    provider: "alpha",
+    model: "high",
+    reason: "quota_exhausted",
+    detail: "quota exhausted",
+    now: new Date(f.clock.now),
+    expiresAt: new Date(f.resetAt),
+    resetKnown: true,
+  });
+
+  f.clock.now = f.resetAt + 100;
+  await scheduler.tick();
+  assert.equal(probeCalls, 1, "must send a live probe before restoring a usage-unsupported model");
+  assert.equal(f.created.length, 0, "must not failback when live probe is still limited");
+  assert.equal(store.listHistory().some(e => e.kind === "quota_recovered"), false);
+  const reCooled = store.isCoolingDown("alpha", "high", new Date(f.clock.now));
+  assert.ok(reCooled, "must re-record cooldown from failed probe");
+});
+
+test("failback auto-resumes recent interrupted chat with a continuation prompt", async t => {
+  const f = await fixture(t);
+  f.snapshot.status = "error";
+  f.snapshot.updatedAt = new Date(f.clock.now - 10_000).toISOString();
+  await f.cooldown();
+  await f.fire();
+  assert.equal(f.created.length, 1);
+  assert.equal(typeof f.created[0].prompt, "string");
+  assert.match(f.created[0].prompt ?? "", /continue|resume/i);
+  assert.equal(f.created[0].metadata?.[NS + "failbackAutoResumed"], true);
+  assert.equal(f.created[0].metadata?.[NS + "failbackResumes"], 1);
+  assert.equal(f.created[0].metadata?.[NS + "failbackResumesTotal"], 1);
+});
+
+test("usage-unsupported model confirms recovery after healthy probe, skips probe when idle/disabled, and backs off repeated limits", async t => {
+  // 1. Healthy live probe allows recovery and shares one cached probe across multiple chats.
+  const f = await fixture(t);
+  const secondSnapshot = { ...f.snapshot, id: "source-2" } as PaseoAgent;
+  let probeCalls = 0;
+  let probeStatus: "healthy" | "short_limit" | "timeout" = "healthy";
+  const multiApi = {
+    agents: {
+      list: async () => ({
+        entries: [{ agent: f.snapshot }, { agent: secondSnapshot }],
+        pageInfo: { nextCursor: null },
+      }),
+      ref: (id: string) => ({
+        refresh: async () => ({ agent: id === "source-2" ? secondSnapshot : f.snapshot }),
+        timeline: {
+          refetch: async () => ({ entries: [
+            { item: { type: "user_message", text: "continue task" } },
+            { item: { type: "assistant_message", text: "Completed." } },
+          ] }),
+          append: async () => {},
+        },
+        setMetadata: async () => {},
+      }),
+      create: async (opts: PaseoWorkspaceAgentCreateOptions) => {
+        if (opts.metadata?.[NS + "probe"]) {
+          probeCalls++;
+          return {
+            id: "probe-" + probeCalls,
+            waitForFinish: async () => {
+              if (probeStatus === "short_limit") {
+                return {
+                  status: "error" as const,
+                  final: null,
+                  error: `Rate limit 429; earliest available at ${new Date(f.clock.now + 30_000).toISOString()}`,
+                  lastMessage: null,
+                };
+              }
+              if (probeStatus === "timeout") {
+                return { status: "timeout" as const, final: null, error: null, lastMessage: null };
+              }
+              return { status: "idle" as const, final: null, error: null, lastMessage: "OK" };
+            },
+            timeline: { refetch: async () => ({ entries: [] }) },
+            archive: async () => ({ archivedAt: new Date(f.clock.now).toISOString() }),
+          };
+        }
+        f.created.push(opts);
+        return { id: "restored-" + f.created.length };
+      },
+    },
+  } as unknown as PaseoApi;
+
+  const dir = await mkdtemp(join(process.cwd(), ".hotswap-probe-multi-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const store = createCooldownStore({ stateDir: dir });
+  const scheduler = createRecoveryScheduler({
+    store,
+    handoffsDir: join(dir, "handoffs"),
+    getSettings: async () => f.settings,
+    now: () => f.clock.now,
+    bufferMilliseconds: 100,
+    healthProber: {
+      invalidate() {},
+      getCatalogProviders: async () => f.settings.tiers[0].candidates.map(c => CatalogProviderSchema.parse({
+        id: c.provider, label: c.provider, status: "available", models: [{ id: c.model, label: c.model }],
+        modes: [{ id: "plan", label: "Read", permissionTier: "safe" }],
+      })),
+      check: async () => ({ healthy: true, status: "healthy", detail: "Available" }),
+    },
+    usageReader: {
+      invalidate() {},
+      assess: async () => ({ exhausted: false, remainingPct: null, resetsAt: null, detail: "Usage unknown" }),
+    },
+    notifications: { send: async () => ({ status: "sent", notificationId: "n1" }) },
+  });
+  t.after(() => scheduler.dispose());
+  scheduler.attachPaseo(multiApi);
+
+  await store.setCooldown({
+    provider: "alpha", model: "high", reason: "rate_limit", detail: "limit",
+    now: new Date(f.clock.now), expiresAt: new Date(f.resetAt), resetKnown: true,
+  });
+  f.clock.now = f.resetAt + 100;
+  await scheduler.tick();
+  assert.equal(probeCalls, 1, "single live probe should verify recovery for all waiting chats");
+  assert.equal(f.created.length, 2);
+  assert.equal(store.listHistory().filter(e => e.kind === "quota_recovered").length, 1);
+
+  // 2. When autoFailbackEnabled is false, no live probe is burned.
+  f.settings.autoFailbackEnabled = false;
+  await store.setCooldown({
+    provider: "alpha", model: "high", reason: "rate_limit", detail: "limit",
+    now: new Date(f.clock.now), expiresAt: new Date(f.clock.now + 60_000), resetKnown: true,
+  });
+  f.clock.now += 60_100;
+  await scheduler.tick();
+  assert.equal(probeCalls, 1);
+
+  // 3. Repeated short-reset probe failures escalate backoff and stop rapid auto-probing after cap.
+  f.settings.autoFailbackEnabled = true;
+  f.store.clearAllCooldowns();
+  const fBackoff = await fixture(t);
+  let backoffProbes = 0;
+  const backoffApi = {
+    ...multiApi,
+    agents: {
+      ...multiApi.agents,
+      list: async () => ({ entries: [{ agent: fBackoff.snapshot }], pageInfo: { nextCursor: null } }),
+      ref: () => ({
+        refresh: async () => ({ agent: fBackoff.snapshot }),
+        timeline: { refetch: async () => ({ entries: [] }), append: async () => {} },
+        setMetadata: async () => {},
+      }),
+      create: async (opts: PaseoWorkspaceAgentCreateOptions) => {
+        if (opts.metadata?.[NS + "probe"]) {
+          backoffProbes++;
+          return {
+            id: "bp-" + backoffProbes,
+            waitForFinish: async () => ({
+              status: "error" as const,
+              final: null,
+              error: `Rate limit 429; earliest available at ${new Date(fBackoff.clock.now + 30_000).toISOString()}`,
+              lastMessage: null,
+            }),
+            timeline: { refetch: async () => ({ entries: [] }) },
+            archive: async () => ({ archivedAt: new Date(fBackoff.clock.now).toISOString() }),
+          };
+        }
+        fBackoff.created.push(opts);
+        return { id: "never" };
+      },
+    },
+  } as unknown as PaseoApi;
+  const dir2 = await mkdtemp(join(process.cwd(), ".hotswap-probe-backoff-"));
+  t.after(() => rm(dir2, { recursive: true, force: true }));
+  const store2 = createCooldownStore({ stateDir: dir2 });
+  const sched2 = createRecoveryScheduler({
+    store: store2,
+    handoffsDir: join(dir2, "handoffs"),
+    getSettings: async () => fBackoff.settings,
+    now: () => fBackoff.clock.now,
+    bufferMilliseconds: 100,
+    healthProber: {
+      invalidate() {},
+      getCatalogProviders: async () => fBackoff.settings.tiers[0].candidates.map(c => CatalogProviderSchema.parse({
+        id: c.provider, label: c.provider, status: "available", models: [{ id: c.model, label: c.model }],
+        modes: [{ id: "plan", label: "Read", permissionTier: "safe" }],
+      })),
+      check: async () => ({ healthy: true, status: "healthy", detail: "Available" }),
+    },
+    usageReader: {
+      invalidate() {},
+      assess: async () => ({ exhausted: false, remainingPct: null, resetsAt: null, detail: "Usage unknown" }),
+    },
+    notifications: { send: async () => ({ status: "sent", notificationId: "n1" }) },
+  });
+  t.after(() => sched2.dispose());
+  sched2.attachPaseo(backoffApi);
+  await store2.setCooldown({
+    provider: "alpha", model: "high", reason: "rate_limit", detail: "limit",
+    now: new Date(fBackoff.clock.now), expiresAt: new Date(fBackoff.clock.now + 60_000), resetKnown: true,
+  });
+  const expectedFloors = [60_000, 5 * 60_000, 15 * 60_000, 30 * 60_000];
+  for (let i = 0; i < expectedFloors.length; i++) {
+    const due = sched2.getNextScheduledAt();
+    assert.ok(due !== null, `attempt ${i + 1} should be scheduled`);
+    fBackoff.clock.now = due;
+    await sched2.tick();
+    const active = store2.isCoolingDown("alpha", "high", new Date(fBackoff.clock.now));
+    assert.ok(active);
+    assert.ok(Date.parse(active.expiresAt) >= fBackoff.clock.now + expectedFloors[i], `attempt ${i + 1} backoff`);
+    assert.equal(active.resetKnown, i < 3, `attempt ${i + 1} resetKnown`);
+  }
+  assert.equal(sched2.getNextScheduledAt(), null, "must stop auto-probing after repeated short-reset failures");
+  assert.equal(fBackoff.created.length, 0);
+
+  // 4. Retryable probe timeout marks reset unverified and schedules retry without failing back.
+  probeStatus = "timeout";
+  const dir3 = await mkdtemp(join(process.cwd(), ".hotswap-probe-timeout-"));
+  t.after(() => rm(dir3, { recursive: true, force: true }));
+  const store3 = createCooldownStore({ stateDir: dir3 });
+  const sched3 = createRecoveryScheduler({
+    store: store3,
+    handoffsDir: join(dir3, "handoffs"),
+    getSettings: async () => f.settings,
+    now: () => f.clock.now,
+    bufferMilliseconds: 100,
+    healthProber: {
+      invalidate() {},
+      getCatalogProviders: async () => f.settings.tiers[0].candidates.map(c => CatalogProviderSchema.parse({
+        id: c.provider, label: c.provider, status: "available", models: [{ id: c.model, label: c.model }],
+        modes: [{ id: "plan", label: "Read", permissionTier: "safe" }],
+      })),
+      check: async () => ({ healthy: true, status: "healthy", detail: "Available" }),
+    },
+    usageReader: {
+      invalidate() {},
+      assess: async () => ({ exhausted: false, remainingPct: null, resetsAt: null, detail: "Usage unknown" }),
+    },
+    notifications: { send: async () => ({ status: "sent", notificationId: "n1" }) },
+  });
+  t.after(() => sched3.dispose());
+  sched3.attachPaseo(multiApi);
+  const createdBefore = f.created.length;
+  await store3.setCooldown({
+    provider: "alpha", model: "high", reason: "rate_limit", detail: "limit",
+    now: new Date(f.clock.now), expiresAt: new Date(f.clock.now + 60_000), resetKnown: true,
+  });
+  f.clock.now += 60_100;
+  await sched3.tick();
+  assert.equal(f.created.length, createdBefore);
+  assert.equal(sched3.getNextScheduledAt(), f.clock.now + 15_000);
+});
+
+test("evaluateFailbackAutoResume distinguishes unfinished work from completed, waiting-for-user, stale and looped chats", () => {
+  const nowMs = Date.parse("2026-12-15T12:30:00Z");
+  const baseSnapshot = {
+    id: "ag-1",
+    provider: "gamma",
+    model: "low",
+    cwd: "/tmp",
+    status: "idle",
+    updatedAt: new Date(nowMs - 60_000).toISOString(),
+    lastActivityAt: new Date(nowMs - 60_000).toISOString(),
+    lastUserMessageAt: new Date(nowMs - 120_000).toISOString(),
+    metadata: {},
+  } as unknown as PaseoAgent;
+
+  // Completed normal Q&A stays idle.
+  assert.deepEqual(evaluateFailbackAutoResume({
+    snapshot: baseSnapshot,
+    timelineItems: [
+      { type: "user_message", text: "Explain the bug." },
+      { type: "assistant_message", text: "Here is the root cause." },
+    ],
+    nowMs,
+  }), { shouldResume: false, skipReason: "completed" });
+
+  // Unanswered user prompt resumes.
+  assert.deepEqual(evaluateFailbackAutoResume({
+    snapshot: baseSnapshot,
+    timelineItems: [{ type: "user_message", text: "Implement the fix." }],
+    nowMs,
+  }), { shouldResume: true, reason: "unanswered_prompt" });
+
+  // Trailing error or dangling tool call resumes.
+  assert.deepEqual(evaluateFailbackAutoResume({
+    snapshot: baseSnapshot,
+    timelineItems: [
+      { type: "user_message", text: "Run tests." },
+      { type: "tool_call", name: "shell", status: "running", callId: "c1" } as unknown as import("@getpaseo/protocol/agent-types").AgentTimelineItem,
+    ],
+    nowMs,
+  }), { shouldResume: true, reason: "interrupted_turn" });
+
+  // Failed lastTurnOutcome resumes even if an earlier assistant message exists.
+  assert.deepEqual(evaluateFailbackAutoResume({
+    snapshot: baseSnapshot,
+    timelineItems: [
+      { type: "user_message", text: "Refactor module." },
+      { type: "assistant_message", text: "Starting step 1." },
+    ],
+    nowMs,
+    lastTurnOutcome: { kind: "failed", error: { message: "stream dropped" } },
+  }), { shouldResume: true, reason: "interrupted_turn" });
+
+  // Incomplete current-turn todo resumes unless the assistant asked the user to confirm.
+  assert.deepEqual(evaluateFailbackAutoResume({
+    snapshot: baseSnapshot,
+    timelineItems: [
+      { type: "user_message", text: "Finish both tasks." },
+      { type: "todo", items: [{ text: "Step 1", completed: true }, { text: "Step 2", completed: false }] },
+      { type: "assistant_message", text: "Completed step 1." },
+    ],
+    nowMs,
+  }), { shouldResume: true, reason: "pending_todos" });
+
+  assert.deepEqual(evaluateFailbackAutoResume({
+    snapshot: baseSnapshot,
+    timelineItems: [
+      { type: "user_message", text: "Draft spec?" },
+      { type: "todo", items: [{ text: "Write spec", completed: false }] },
+      { type: "assistant_message", text: "초안을 작성할까요?" },
+    ],
+    nowMs,
+  }), { shouldResume: false, skipReason: "awaiting_user" });
+
+  // Stale unfinished chat (>30m old) never wakes up.
+  assert.deepEqual(evaluateFailbackAutoResume({
+    snapshot: {
+      ...baseSnapshot,
+      status: "error",
+      lastActivityAt: new Date(nowMs - AUTO_RESUME_RECENCY_MS - 1000).toISOString(),
+      updatedAt: new Date(nowMs - AUTO_RESUME_RECENCY_MS - 1000).toISOString(),
+    } as unknown as PaseoAgent,
+    timelineItems: [{ type: "user_message", text: "Old failed task" }],
+    nowMs,
+  }), { shouldResume: false, skipReason: "stale" });
+
+  // Same-turn repeat and total cap prevent ping-pong loops.
+  assert.deepEqual(evaluateFailbackAutoResume({
+    snapshot: {
+      ...baseSnapshot,
+      status: "error",
+      metadata: {
+        [NS + "failbackResumes"]: 1,
+        [NS + "failbackResumesTotal"]: 1,
+        [NS + "failbackResumeUserAt"]: baseSnapshot.lastUserMessageAt,
+      },
+    } as unknown as PaseoAgent,
+    timelineItems: [{ type: "user_message", text: "Fix bug" }],
+    nowMs,
+  }), { shouldResume: false, skipReason: "resume_limit" });
+
+  assert.deepEqual(evaluateFailbackAutoResume({
+    snapshot: {
+      ...baseSnapshot,
+      status: "error",
+      metadata: { [NS + "failbackResumesTotal"]: 1 },
+    } as unknown as PaseoAgent,
+    timelineItems: [{ type: "user_message", text: "Continue the interrupted task in this workspace.\n..." }],
+    nowMs,
+  }), { shouldResume: false, skipReason: "resume_limit" });
+
+  // Empty / notice-only chat never wakes up.
+  assert.deepEqual(evaluateFailbackAutoResume({
+    snapshot: { ...baseSnapshot, status: "error" } as unknown as PaseoAgent,
+    timelineItems: [],
+    nowMs,
+  }), { shouldResume: false, skipReason: "empty" });
+});
+
+test("queued pending failback auto-resumes when the active turn fails", async t => {
+  const f = await fixture(t);
+  f.snapshot.status = "running";
+  f.snapshot.updatedAt = new Date(f.clock.now).toISOString();
+  await f.cooldown();
+  await f.fire();
+  assert.equal(f.scheduler.hasPendingFailback(f.snapshot.id), true);
+  f.snapshot.status = "idle";
+  const resumed = await f.scheduler.runPendingFailback(
+    f.snapshot.id,
+    undefined,
+    { kind: "failed", error: { message: "provider reset" } },
+  );
+  assert.equal(resumed, true);
+  assert.equal(f.created.length, 1);
+  assert.equal(typeof f.created[0].prompt, "string");
+});
+
+test("failback auto-resume also forwards recent validated images", async t => {
+  const dir = await mkdtemp(join(process.cwd(), ".hotswap-failback-img-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const { mkdir } = await import("node:fs/promises");
+  const uploadsDir = join(dir, "uploads", "u3");
+  await mkdir(uploadsDir, { recursive: true });
+  const pngBytes = Buffer.from(
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8DwHwAFBQIAX8jx0gAAAABJRU5ErkJggg==",
+    "base64",
+  );
+  const imagePath = join(uploadsDir, "shot.png");
+  await writeFile(imagePath, pngBytes);
+  const f = await fixture(t);
+  const previous = process.env.PASEO_HOME;
+  try {
+    process.env.PASEO_HOME = dir;
+    const store = createCooldownStore({ stateDir: dir });
+    const created: PaseoWorkspaceAgentCreateOptions[] = [];
+    const snap = { ...f.snapshot, status: "error", updatedAt: new Date(f.clock.now).toISOString() } as PaseoAgent;
+    const paseo = {
+      agents: {
+        list: async () => ({ entries: [{ agent: snap }], pageInfo: { nextCursor: null } }),
+        ref: () => ({
+          refresh: async () => ({ agent: snap }),
+          timeline: {
+            refetch: async () => ({
+              entries: [{
+                item: {
+                  type: "user_message",
+                  text: "fix this UI bug",
+                  images: [{ id: "i1", fileName: "shot.png", mimeType: "image/png", size: pngBytes.length, path: imagePath }],
+                },
+              }],
+            }),
+            append: async () => {},
+          },
+          setMetadata: async () => {},
+        }),
+        create: async (opts: PaseoWorkspaceAgentCreateOptions) => { created.push(opts); return { id: "restored-img" }; },
+      },
+    } as unknown as PaseoApi;
+    const sched = createRecoveryScheduler({
+      store,
+      handoffsDir: join(dir, "handoffs"),
+      getSettings: async () => f.settings,
+      now: () => f.clock.now,
+      bufferMilliseconds: 100,
+      healthProber: {
+        invalidate() {},
+        getCatalogProviders: async () => f.settings.tiers[0].candidates.map(c => CatalogProviderSchema.parse({
+          id: c.provider, label: c.provider, status: "available", models: [{ id: c.model, label: c.model }],
+          modes: [{ id: "plan", label: "Read", permissionTier: "safe" }],
+        })),
+        check: async () => ({ healthy: true, status: "healthy", detail: "Available" }),
+      },
+      usageReader: {
+        invalidate() {},
+        assess: async () => ({ exhausted: false, remainingPct: 90, resetsAt: null, detail: "Usage available" }),
+      },
+      notifications: { send: async () => ({ status: "sent", notificationId: "n1" }) },
+    });
+    t.after(() => sched.dispose());
+    sched.attachPaseo(paseo);
+    await store.setCooldown({
+      provider: "alpha", model: "high", reason: "rate_limit", detail: "limit",
+      now: new Date(f.clock.now), expiresAt: new Date(f.resetAt), resetKnown: true,
+    });
+    f.clock.now = f.resetAt + 100;
+    await sched.tick();
+    assert.equal(created.length, 1);
+    assert.deepEqual(created[0].images, [{ data: pngBytes.toString("base64"), mimeType: "image/png" }]);
+  } finally {
+    if (previous === undefined) delete process.env.PASEO_HOME;
+    else process.env.PASEO_HOME = previous;
   }
 });

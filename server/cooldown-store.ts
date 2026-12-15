@@ -5,6 +5,7 @@ import { homedir } from "node:os";
 import path from "node:path";
 import { z } from "zod";
 import { PLUGIN_ID } from "../shared/constants";
+import type { HandoffSignal } from "../shared/rpc";
 import {
   candidateKey, CooldownEntrySchema, LegacyRoutingEventKindSchema, RoutingEventSchema,
   type CooldownEntry, type LimitReason, type RoutingEvent,
@@ -49,6 +50,8 @@ export interface CooldownStore {
   recordHandoffTarget(sourceAgentId: string, replacementAgentId: string, context?: HandoffRecordContext): void;
   getRevision(): number;
   onChange(listener: (revision: number) => void): () => void;
+  emitHandoff(signal: HandoffSignal): void;
+  onHandoff(listener: (signal: HandoffSignal) => void): () => void;
   pruneExpired(now?: Date): Promise<number>;
 }
 
@@ -85,6 +88,7 @@ export function createCooldownStore(options: { stateDir?: string } = {}): Cooldo
   const dir = options.stateDir ?? path.join(paseoHome, "plugin-data", PLUGIN_ID);
   const file = path.join(dir, "state.json");
   const listeners = new Set<(revision: number) => void>();
+  const handoffListeners = new Set<(signal: HandoffSignal) => void>();
   const handoffTargets = new Map<string, HandoffRecord>();
   let state = empty();
   let queue = Promise.resolve();
@@ -230,6 +234,15 @@ export function createCooldownStore(options: { stateDir?: string } = {}): Cooldo
     onChange(listener) {
       listeners.add(listener);
       return () => { listeners.delete(listener); };
+    },
+    emitHandoff(signal) {
+      for (const listener of handoffListeners) {
+        try { listener({ ...signal }); } catch { /* A subscriber cannot fail a committed handoff. */ }
+      }
+    },
+    onHandoff(listener) {
+      handoffListeners.add(listener);
+      return () => { handoffListeners.delete(listener); };
     },
   };
 }

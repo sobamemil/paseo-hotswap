@@ -2,12 +2,14 @@ import { Text } from "react-native";
 import { useSettings, useTranslation, type PluginClientContext, type PluginSidebarItemProps } from "@getpaseo/plugin/client";
 import { SidebarRow } from "@getpaseo/plugin/client/ui";
 import { HOTSWAP_ICON } from "./shared/brand-icon";
+import { createHandoffFollower } from "./client/agent-navigation";
 import { RouterPill, useCatalog, useRouterState } from "./client/RouterPill";
 import { RouterSettingsScreen } from "./client/SettingsScreen";
 import { RouterStatusScreen } from "./client/StatusScreen";
 import { TimelineNotice } from "./client/TimelineNotice";
 import { messages } from "./client/i18n";
 import { TIMELINE_NOTICE_KIND } from "./shared/constants";
+import { changesSubscription } from "./shared/rpc";
 import { routerSettings } from "./shared/settings";
 import { candidateKey, canonicalModelKey, TimelineNoticeDataSchema } from "./shared/types";
 
@@ -51,6 +53,16 @@ function HotSwapSidebar({ host, theme, currentScreen, openScreen }: PluginSideba
 }
 
 export default function contribute(client: PluginClientContext) {
+  const workspaceLayout = typeof client.workspaceLayout === "function"
+    ? (workspaceId: string) => client.workspaceLayout(workspaceId)
+    : undefined;
+  const follower = createHandoffFollower(workspaceLayout);
+  const handoffSubscription = typeof client.subscribe === "function"
+    ? client.subscribe(changesSubscription, {}, event => {
+      if (event.handoff) follower.handleHandoff(event.handoff);
+    })
+    : null;
+  void handoffSubscription?.ready.catch(() => undefined);
   const removers = [
     client.addSettingsScreen({
       id: "router", title: messages.message("settings.title"), icon: HOTSWAP_ICON,
@@ -71,13 +83,20 @@ export default function contribute(client: PluginClientContext) {
       keywords: ["HotSwap", "라우터", "모델", "쿨다운", "failover"],
       onSelect: context => context.openScreen({ screenId: "status" }),
     }),
-    client.addComposerPillItem({ id: "router-status", title: messages.message("pill.title"), Component: RouterPill }),
+    client.addComposerPillItem({
+      id: "router-status", title: messages.message("pill.title"),
+      Component: props => <RouterPill {...props} trackVisibleAgent={follower.trackVisibleAgent} />,
+    }),
     client.addTimelineRenderer({
       kind: TIMELINE_NOTICE_KIND, version: 1, schema: TimelineNoticeDataSchema,
-      Component: props => <TimelineNotice {...props} openScreen={input => client.openScreen(input)} />,
+      Component: props => (
+        <TimelineNotice {...props} openScreen={input => client.openScreen(input)} workspaceLayout={workspaceLayout} />
+      ),
     }),
   ];
   return async () => {
+    await handoffSubscription?.release().catch(() => undefined);
+    follower.dispose();
     await Promise.all(removers.map(async remove => remove()));
   };
 }
