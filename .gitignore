@@ -2,3 +2,4 @@ node_modules
 .cache/
 *.tsbuildinfo
 .DS_Store
+.router-relay-test-*/

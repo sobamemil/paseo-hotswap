@@ -81,7 +81,10 @@ function boundedSignal(text: string) {
   const capped = text.slice(0, end);
   // A whitespace boundary already ends a complete token. Preserve JSON delimiters.
   if (/\s/.test(text[end])) return capped;
-  return capped.replace(/[\p{L}\p{N}_]+$/u, "") || capped;
+  const points = Array.from(capped);
+  let keep = points.length;
+  while (keep > 0 && /[\p{L}\p{N}_]/u.test(points[keep - 1])) keep--;
+  return points.slice(0, keep).join("");
 }
 
 const paymentStatus = /(?<![\\/])\b(?:HTTP(?:\/\d+(?:\.\d+)?)?|status|code)(?:\s*:\s*|\s+)\(?402\b(?!:\d)|\bError:\s*402:|\b(?:billing|payment|usage|balance)(?:\s+failed)?\s*\(402\)|(?:\b402|\(402\))(?::\s*|\s+)(?:billing|payment|usage|balance)\b/i;

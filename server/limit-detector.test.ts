@@ -277,3 +277,16 @@ test("a long JSON trace preserves the preceding rate limit code", () => {
   assert.equal(failed(text)?.reason, "rate_limit");
   assert.equal(completed({ type: "error", message: text })?.reason, "rate_limit");
 });
+
+test("a long cut token followed by a delimiter is trimmed in linear time", () => {
+  const text = "a".repeat(4095) + "." + "b".repeat(100);
+  const started = performance.now();
+  for (let index = 0; index < 200; index++) {
+    completed({ type: "error", message: text });
+  }
+  assert.ok(performance.now() - started < 100);
+});
+
+test("an unbroken token cut at the limit is not a signal", () => {
+  assert.equal(failed("x_".repeat(2040) + "payment_requiredness_" + "y".repeat(50)), null);
+});
