@@ -77,6 +77,10 @@ function boundedSignal(text: string) {
     end += point.length;
     if (++count === MAX_SIGNAL_CODE_POINTS) break;
   }
+  // A cut inside a token can turn a longer number into a status code.
+  if (end < text.length && !/\s/.test(text[end])) {
+    while (end > 0 && !/\s/.test(text[end - 1])) end--;
+  }
   return text.slice(0, end);
 }
 

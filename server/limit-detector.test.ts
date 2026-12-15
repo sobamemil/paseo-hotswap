@@ -246,3 +246,13 @@ for (const [message, reason] of [
     assert.equal(completed({ type: "assistant_message", text: message })?.reason, reason);
   });
 }
+
+for (const point of ["a", "😀"]) {
+  test("signal cap does not manufacture HTTP 402 from HTTP 4020 after " + point, () => {
+    const prefix = point.repeat(4087) + " HTTP 402";
+    assert.equal(failed(prefix + "0"), null);
+    assert.equal(completed({ type: "error", message: prefix + "0 denied" }), null);
+    assert.equal(failed(prefix + " denied")?.reason, "spend_cap");
+    assert.equal(failed(prefix)?.reason, "spend_cap");
+  });
+}
