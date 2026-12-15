@@ -2,8 +2,8 @@ import { useState, type ReactNode } from "react";
 import { Pressable, Text, View } from "react-native";
 import { useRpc, useSettings, useTranslation, type PluginSurfaceProps, type PluginOpenScreenInput } from "@getpaseo/plugin/client";
 import {
-  Icon, Loading, Modal, ProviderIcon, ScrollView, SettingsAction, SettingsCard, SettingsInput,
-  SettingsSection, SettingsSelect, SettingsSwitch, useToast,
+  Icon, Loading, Modal, ScrollView, SettingsAction, SettingsCard, SettingsInput,
+  SettingsSection, SettingsSelect, useToast,
 } from "@getpaseo/plugin/client/ui";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { isLoopbackHttpUrl } from "../shared/constants";
@@ -15,44 +15,13 @@ import {
 } from "../shared/types";
 import { routerKey, useRouterState } from "./RouterPill";
 import {
-  ActionButton, canonicalModelKey, emptyChoice, HealthLabel, ModelFields, normalizeChoice, ToolbarButton, useCatalog,
+  ActionButton, canonicalModelKey, emptyChoice, ModelFields, normalizeChoice, useCatalog,
 } from "./StatusScreen";
+import { SettingsModelRow } from "./SettingsModelRow";
+import { InfoTipButton, OptionSwitchRow, SettingsPillButton } from "./SettingsOptionRow";
 
 type Translate = ReturnType<typeof useTranslation<typeof messages.resources.en>>["t"];
 type Colors = PluginSurfaceProps["theme"]["colors"];
-
-export function InfoTipButton({
-  colors, label, open, onPress,
-}: {
-  colors: Colors; label: string; open: boolean; onPress(): void;
-}) {
-  return (
-    <Pressable
-      accessibilityRole="button"
-      accessibilityLabel={label}
-      accessibilityState={{ expanded: open }}
-      hitSlop={8}
-      onPress={onPress}
-      style={({ pressed }) => ({
-        width: 24,
-        height: 24,
-        borderRadius: 12,
-        alignItems: "center",
-        justifyContent: "center",
-        backgroundColor: open ? colors.surface2 : "transparent",
-        opacity: pressed ? 0.65 : 1,
-      })}
-    >
-      <Text style={{
-        fontSize: 13,
-        fontWeight: "600",
-        color: open ? colors.foreground : colors.foregroundMuted,
-      }}>
-        ⓘ
-      </Text>
-    </Pressable>
-  );
-}
 
 function OptionWithHelp({
   colors, label, help, children,
@@ -64,7 +33,7 @@ function OptionWithHelp({
   return (
     <View>
       <View style={{ minWidth: 0 }}>{children}</View>
-      <View style={{ paddingHorizontal: 14, paddingBottom: open ? 6 : 8, flexDirection: "row", alignItems: "center" }}>
+      <View style={{ paddingHorizontal: 14, paddingTop: 2, paddingBottom: open ? 6 : 8, flexDirection: "row", alignItems: "center" }}>
         <InfoTipButton
           colors={colors}
           label={t("common.aboutOption", { label })}
@@ -393,10 +362,8 @@ export function RouterSettingsScreen({ host, layout, theme, openScreen }: Settin
     key: typeof switchingSwitches[number][0] | typeof reliabilitySwitches[number][0],
     hintKey: typeof switchingSwitches[number][1] | typeof reliabilitySwitches[number][1],
   ) => (
-    <OptionWithHelp key={key} colors={colors} label={t(`settings.${key}`)} help={t(`settings.${hintKey}`)}>
-      <SettingsSwitch label={t(`settings.${key}`)}
-        value={values[key]} disabled={busy} onValueChange={value => update({ [key]: value })} />
-    </OptionWithHelp>
+    <OptionSwitchRow key={key} colors={colors} label={t(`settings.${key}`)} help={t(`settings.${hintKey}`)}
+      value={values[key]} disabled={busy} onValueChange={value => update({ [key]: value })} />
   );
   return (
     <ScrollView style={{ flex: 1, backgroundColor: colors.surface0 }} keyboardShouldPersistTaps="handled"
@@ -405,19 +372,16 @@ export function RouterSettingsScreen({ host, layout, theme, openScreen }: Settin
 
       {/* Master Switch Card */}
       <SettingsCard>
-        <OptionWithHelp colors={colors} label={t("settings.enabled")} help={t("settings.intro")}>
-          <SettingsSwitch label={t("settings.enabled")}
-            value={values.enabled} disabled={busy}
-            onValueChange={enabled => update({ enabled })} />
-        </OptionWithHelp>
+        <OptionSwitchRow colors={colors} label={t("settings.enabled")} help={t("settings.intro")}
+          value={values.enabled} disabled={busy} onValueChange={enabled => update({ enabled })} />
         <View style={{
           paddingHorizontal: 14, paddingVertical: 10,
           borderTopWidth: 1, borderTopColor: colors.border,
-          flexDirection: "row", flexWrap: "wrap", gap: 8,
+          flexDirection: "row", flexWrap: "wrap", justifyContent: "space-between", gap: 6,
         }}>
-          <ToolbarButton colors={colors} title={t("pill.openDashboard")} icon="Activity"
+          <SettingsPillButton colors={colors} title={t("pill.openDashboard")} icon="Activity" tone="accent"
             onPress={() => openScreen({ screenId: "status" })} />
-          <ToolbarButton colors={colors} title={t("settings.reset")} icon="RotateCcw" disabled={busy}
+          <SettingsPillButton colors={colors} title={t("settings.reset")} icon="RotateCcw" disabled={busy}
             onPress={() => setDialog({ kind: "reset" })} />
         </View>
       </SettingsCard>
@@ -446,18 +410,19 @@ export function RouterSettingsScreen({ host, layout, theme, openScreen }: Settin
         <SettingsSection title={t("tier.title")}>
           <View style={{ gap: 8 }}>
             <Text style={muted}>{t("tier.order")}</Text>
-            <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
-              <ToolbarButton colors={colors} title={t("tier.autoTier")} icon="Sparkles"
-                disabled={busy || conflict} onPress={() => onPresetPress("tier")} />
-              <ToolbarButton colors={colors} title={t("tier.autoRole")} icon="Layers"
-                disabled={busy || conflict} onPress={() => onPresetPress("role")} />
-              <ToolbarButton colors={colors} title={t("tier.blank")} icon="Plus"
+            <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 6 }}>
+              <SettingsPillButton colors={colors} title={t("tier.blank")} icon="Plus" tone="primary"
                 disabled={busy} onPress={addTier} />
+              <SettingsPillButton colors={colors} title={t("tier.autoTier")} icon="Sparkles" tone="secondary"
+                disabled={busy || conflict} onPress={() => onPresetPress("tier")} />
+              <SettingsPillButton colors={colors} title={t("tier.autoRole")} icon="Layers" tone="secondary"
+                disabled={busy || conflict} onPress={() => onPresetPress("role")} />
               {values.tiers.length > 1 && (
-                <ToolbarButton colors={colors}
-                  title={t(allCollapsed ? "tier.expandAll" : "tier.collapseAll")}
-                  icon={allCollapsed ? "ChevronDown" : "ChevronUp"}
-                  onPress={toggleAllCollapsed} />
+                <View style={{ marginLeft: "auto" }}>
+                  <SettingsPillButton colors={colors}
+                    title={t(allCollapsed ? "tier.expandAll" : "tier.collapseAll")}
+                    icon={allCollapsed ? "ChevronDown" : "ChevronUp"} onPress={toggleAllCollapsed} />
+                </View>
               )}
             </View>
           </View>
@@ -466,12 +431,15 @@ export function RouterSettingsScreen({ host, layout, theme, openScreen }: Settin
 
           {values.tiers.map(tier => {
             const others = values.tiers.filter(other => other.id !== tier.id);
-            const health = state.data?.tierHealth[tier.id] ?? [];
+            const health = state.data?.tierHealth[tier.id];
+            const healthByKey = new Map(health?.map(item => [item.key, item]));
+            const enabled = tier.candidates.filter(candidate => candidate.enabled);
+            const healthy = enabled.filter(candidate =>
+              healthByKey.get(candidateKey(candidate.provider, candidate.model))?.status === "healthy").length;
             const candidates = tier.candidates;
             const isCollapsed = Boolean(collapsed[tier.id]);
             const showOptions = Boolean(groupOptionsOpen[tier.id]);
             const changeCandidates = (next: RouteCandidate[]) => changeTier(tier.id, { candidates: next });
-            const btnHeight = layout.compact ? 34 : 30;
             return (
               <SettingsCard key={tier.id + ":" + formVersion}>
                 <Pressable accessibilityRole="button" accessibilityState={{ expanded: !isCollapsed }}
@@ -487,6 +455,14 @@ export function RouterSettingsScreen({ host, layout, theme, openScreen }: Settin
                     <Text style={{ fontSize: 15, fontWeight: "700", color: colors.foreground }}>
                       {tier.name || t("tier.new")}
                     </Text>
+                    <View style={{
+                      backgroundColor: colors.surface2, borderRadius: 8,
+                      paddingHorizontal: 7, paddingVertical: 2,
+                    }}>
+                      <Text style={{ fontSize: 11, color: colors.foregroundMuted }}>
+                        {t("tier.modelCount", { count: candidates.length })}
+                      </Text>
+                    </View>
                     {tier.localOnly && (
                       <View style={{
                         backgroundColor: colors.surface2, borderRadius: 6,
@@ -498,9 +474,12 @@ export function RouterSettingsScreen({ host, layout, theme, openScreen }: Settin
                       </View>
                     )}
                   </View>
-                  <Text style={{ fontSize: 12, color: colors.foregroundMuted }}>
-                    {t("tier.count", { count: candidates.length })}
-                  </Text>
+                  {health && enabled.length > 0 && (
+                    <Text accessibilityLabel={t("tier.healthCount", { healthy, total: enabled.length })}
+                      style={{ fontSize: 12, color: healthy > 0 ? colors.statusSuccess : colors.foregroundMuted }}>
+                      {healthy}/{enabled.length}
+                    </Text>
+                  )}
                 </Pressable>
                 {!isCollapsed && (
                   <>
@@ -510,206 +489,26 @@ export function RouterSettingsScreen({ host, layout, theme, openScreen }: Settin
                       </View>
                     )}
 
-                    {/* Candidate Rows First */}
-                    {candidates.map((candidate, index) => {
-                      const { provider, model, modeId, thinkingOptionId } = candidate;
-                      const key = candidateKey(provider, model);
-                      const status = health[index]?.key === key ? health[index] : health.find(h => h.key === key);
-                      const display = resolveFriendlyDisplay(providers, provider, model);
-                      const providerInfo = providers.find(p => p.id === provider);
-                      const modelInfo = providerInfo?.models.find(m => m.id === model || m.aliases.includes(model));
-                      const badges = [
-                        modeId && (providerInfo?.modes.find(mode => mode.id === modeId)?.label || t("model.mode")),
-                        thinkingOptionId && (modelInfo?.thinkingOptions.find(option => option.id === thinkingOptionId)?.label || t("model.thinking")),
-                        candidate.healthCheckUrl && t("model.probe"),
-                      ].filter((badge): badge is string => Boolean(badge));
+                    {candidates.map((candidate, index) => (
+                      <SettingsModelRow key={candidate.id} candidate={candidate} index={index} count={candidates.length}
+                        colors={colors} providers={providers} compact={layout.compact} disabled={busy}
+                        health={healthByKey.get(candidateKey(candidate.provider, candidate.model))}
+                        onMove={delta => changeCandidates(move(candidates, index, index + delta))}
+                        onEdit={() => setDialog({ kind: "candidate", tier: tier.id, candidate: candidate.id })}
+                        onToggle={enabled => changeCandidates(candidates.map(c => c.id === candidate.id ? { ...c, enabled } : c))}
+                        onRemove={() => changeCandidates(candidates.filter(c => c.id !== candidate.id))} />
+                    ))}
 
-                      const titleLine = (
-                        <View style={{
-                          flex: 1, flexDirection: "row", alignItems: "center", gap: 7,
-                          opacity: candidate.enabled ? 1 : 0.65,
-                        }}>
-                          <Text style={{ fontSize: 12, fontWeight: "700", color: colors.foregroundMuted }}>
-                            #{index + 1}
-                          </Text>
-                          <ProviderIcon color={colors.foreground} provider={provider} size={16} />
-                          <Text style={{ flex: 1, color: colors.foreground, fontWeight: "600", fontSize: 14 }}>
-                            {candidate.label || display.modelLabel}
-                          </Text>
-                        </View>
-                      );
-
-                      const metaLine = (
-                        <View style={{
-                          flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: 6,
-                          opacity: candidate.enabled ? 1 : 0.65,
-                        }}>
-                          <Text style={{ color: colors.foregroundMuted, fontSize: 12 }}>
-                            {display.providerLabel}
-                          </Text>
-                          {badges.map((badge, i) => (
-                            <Text key={i} style={{
-                              color: colors.foregroundMuted, backgroundColor: colors.surface2,
-                              fontSize: 12, paddingHorizontal: 7, paddingVertical: 2, borderRadius: 6,
-                            }}>
-                              {badge}
-                            </Text>
-                          ))}
-                        </View>
-                      );
-
-                      const actionButtons = (
-                        <View style={{ flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: 6 }}>
-                          <Pressable accessibilityRole="button" accessibilityLabel={t("model.up")}
-                            disabled={busy || index === 0}
-                            onPress={() => changeCandidates(move(candidates, index, index - 1))}
-                            style={({ pressed }) => ({
-                              width: btnHeight, height: btnHeight, borderRadius: 8, borderWidth: 1,
-                              borderColor: colors.border, backgroundColor: colors.surface2,
-                              alignItems: "center", justifyContent: "center",
-                              opacity: busy || index === 0 ? 0.35 : pressed ? 0.7 : 1,
-                            })}>
-                            <Icon name="ArrowUp" size={14} color={colors.foreground} />
-                          </Pressable>
-                          <Pressable accessibilityRole="button" accessibilityLabel={t("model.down")}
-                            disabled={busy || index === candidates.length - 1}
-                            onPress={() => changeCandidates(move(candidates, index, index + 1))}
-                            style={({ pressed }) => ({
-                              width: btnHeight, height: btnHeight, borderRadius: 8, borderWidth: 1,
-                              borderColor: colors.border, backgroundColor: colors.surface2,
-                              alignItems: "center", justifyContent: "center",
-                              opacity: busy || index === candidates.length - 1 ? 0.35 : pressed ? 0.7 : 1,
-                            })}>
-                            <Icon name="ArrowDown" size={14} color={colors.foreground} />
-                          </Pressable>
-                          <Pressable accessibilityRole="button" accessibilityLabel={t("common.edit")}
-                            disabled={busy}
-                            onPress={() => setDialog({ kind: "candidate", tier: tier.id, candidate: candidate.id })}
-                            style={({ pressed }) => ({
-                              minHeight: btnHeight, paddingHorizontal: layout.compact ? 10 : 8, borderRadius: 8, borderWidth: 1,
-                              borderColor: colors.border, backgroundColor: colors.surface2,
-                              flexDirection: "row", alignItems: "center", gap: 4,
-                              opacity: busy ? 0.4 : pressed ? 0.7 : 1,
-                            })}>
-                            <Icon name="Pencil" size={12} color={colors.foreground} />
-                            <Text style={{ fontSize: 12, fontWeight: "500", color: colors.foreground }}>{t("common.edit")}</Text>
-                          </Pressable>
-                          <Pressable accessibilityRole="switch" accessibilityLabel={t("model.enabled")}
-                            accessibilityState={{ checked: candidate.enabled, disabled: busy }}
-                            disabled={busy}
-                            onPress={() => changeCandidates(candidates.map((c, i) => i === index ? { ...c, enabled: !c.enabled } : c))}
-                            style={({ pressed }) => ({
-                              minHeight: btnHeight, paddingHorizontal: layout.compact ? 10 : 8, borderRadius: 8, borderWidth: 1,
-                              borderColor: candidate.enabled ? colors.accent : colors.border,
-                              backgroundColor: candidate.enabled ? colors.surface2 : "transparent",
-                              flexDirection: "row", alignItems: "center", gap: 5,
-                              opacity: busy ? 0.4 : pressed ? 0.7 : 1,
-                            })}>
-                            <View style={{
-                              width: 6, height: 6, borderRadius: 3,
-                              backgroundColor: candidate.enabled ? colors.statusSuccess : colors.foregroundMuted,
-                            }} />
-                            <Text style={{
-                              fontSize: 12, fontWeight: "600",
-                              color: candidate.enabled ? colors.foreground : colors.foregroundMuted,
-                            }}>
-                              {t(candidate.enabled ? "model.on" : "model.off")}
-                            </Text>
-                          </Pressable>
-                          <Pressable accessibilityRole="button" accessibilityLabel={t("model.remove")}
-                            disabled={busy}
-                            onPress={() => changeCandidates(candidates.filter((_, i) => i !== index))}
-                            style={({ pressed }) => ({
-                              width: btnHeight, height: btnHeight, borderRadius: 8, borderWidth: 1,
-                              borderColor: colors.border, backgroundColor: "transparent",
-                              alignItems: "center", justifyContent: "center",
-                              opacity: busy ? 0.4 : pressed ? 0.7 : 1,
-                            })}>
-                            <Icon name="X" size={14} color={colors.statusDanger} />
-                          </Pressable>
-                        </View>
-                      );
-
-                      return (
-                        <View key={candidate.id} style={{
-                          paddingHorizontal: 14, paddingVertical: layout.compact ? 12 : 10,
-                          borderTopWidth: index ? 1 : 0, borderTopColor: colors.border,
-                        }}>
-                          {layout.compact ? (
-                            <View style={{ gap: 8 }}>
-                              <View style={{
-                                flexDirection: "row", alignItems: "center",
-                                justifyContent: "space-between", gap: 8,
-                              }}>
-                                {titleLine}
-                                <HealthLabel colors={colors} health={status} disabled={!candidate.enabled} compact />
-                              </View>
-                              {metaLine}
-                              {actionButtons}
-                            </View>
-                          ) : (
-                            <View style={{
-                              flexDirection: "row", alignItems: "center",
-                              justifyContent: "space-between", gap: 10,
-                            }}>
-                              <View style={{ flex: 1, gap: 4 }}>
-                                {titleLine}
-                                {metaLine}
-                              </View>
-                              <View style={{
-                                flexDirection: "row", alignItems: "center",
-                                justifyContent: "flex-end", flexWrap: "wrap", gap: 8,
-                              }}>
-                                <HealthLabel colors={colors} health={status} disabled={!candidate.enabled} />
-                                {actionButtons}
-                              </View>
-                            </View>
-                          )}
-                        </View>
-                      );
-                    })}
-
-                    {/* Add Model Row */}
                     <View style={{
-                      paddingHorizontal: 14, paddingVertical: 10,
-                      borderTopWidth: 1, borderTopColor: colors.border,
-                      flexDirection: "row", alignItems: "center",
+                      paddingHorizontal: 10, paddingVertical: 5, borderTopWidth: 1, borderTopColor: colors.border,
+                      flexDirection: "row", flexWrap: "wrap", alignItems: "center", justifyContent: "space-between",
                     }}>
-                      <Pressable accessibilityRole="button" accessibilityLabel={t("model.add")} disabled={busy}
-                        onPress={() => setDialog({ kind: "candidate", tier: tier.id })}
-                        style={({ pressed }) => ({
-                          minHeight: layout.compact ? 36 : 34, paddingHorizontal: 12, borderRadius: 8, borderWidth: 1,
-                          borderColor: colors.border, backgroundColor: colors.surface2,
-                          flexDirection: "row", alignItems: "center", gap: 6,
-                          opacity: busy ? 0.4 : pressed ? 0.7 : 1,
-                        })}>
-                        <Icon name="Plus" size={14} color={colors.foreground} />
-                        <Text style={{ fontSize: 13, fontWeight: "600", color: colors.foreground }}>{t("model.add")}</Text>
-                      </Pressable>
+                      <SettingsPillButton colors={colors} title={t("model.add")} icon="Plus" disabled={busy}
+                        onPress={() => setDialog({ kind: "candidate", tier: tier.id })} />
+                      <SettingsPillButton colors={colors} title={t("tier.options")}
+                        icon={showOptions ? "ChevronUp" : "ChevronDown"} disabled={busy} expanded={showOptions}
+                        onPress={() => setGroupOptionsOpen(prev => ({ ...prev, [tier.id]: !prev[tier.id] }))} />
                     </View>
-
-                    {/* Collapsible Group Options */}
-                    <Pressable accessibilityRole="button" accessibilityState={{ expanded: showOptions }}
-                      onPress={() => setGroupOptionsOpen(prev => ({ ...prev, [tier.id]: !prev[tier.id] }))}
-                      style={({ pressed }) => ({
-                        paddingHorizontal: 14, paddingVertical: 11,
-                        borderTopWidth: 1, borderTopColor: colors.border,
-                        flexDirection: "row", alignItems: "center", justifyContent: "space-between",
-                        gap: 8, opacity: pressed ? 0.75 : 1,
-                      })}>
-                      <View style={{ flexDirection: "row", alignItems: "center", gap: 7 }}>
-                        <Icon name="Sliders" size={14} color={colors.foregroundMuted} />
-                        <Text style={{ fontSize: 13, fontWeight: "600", color: colors.foregroundMuted }}>
-                          {t("tier.options")}
-                        </Text>
-                      </View>
-                      <View style={{ flexDirection: "row", alignItems: "center", gap: 4 }}>
-                        <Text style={{ fontSize: 12, fontWeight: "500", color: colors.foregroundMuted }}>
-                          {t(showOptions ? "settings.hide" : "settings.show")}
-                        </Text>
-                        <Icon name={showOptions ? "ChevronUp" : "ChevronDown"} size={15} color={colors.foregroundMuted} />
-                      </View>
-                    </Pressable>
 
                     {showOptions && (
                       <>
@@ -717,10 +516,9 @@ export function RouterSettingsScreen({ host, layout, theme, openScreen }: Settin
                           onChangeText={name => changeTier(tier.id, { name })} />
                         <SettingsInput label={t("tier.description")} initialValue={tier.description} disabled={busy}
                           onChangeText={description => changeTier(tier.id, { description })} />
-                        <OptionWithHelp colors={colors} label={t("tier.localOnly")} help={t("tier.localHint")}>
-                          <SettingsSwitch label={t("tier.localOnly")} value={tier.localOnly} disabled={busy}
-                            onValueChange={localOnly => changeTier(tier.id, { localOnly })} />
-                        </OptionWithHelp>
+                        <OptionSwitchRow colors={colors} label={t("tier.localOnly")} help={t("tier.localHint")}
+                          value={tier.localOnly} disabled={busy}
+                          onValueChange={localOnly => changeTier(tier.id, { localOnly })} />
                         <OptionWithHelp colors={colors} label={t("tier.policy")} help={t("tier.policyHint")}>
                           <SettingsSelect label={t("tier.policy")} value={tier.onAllExhausted}
                             options={[
