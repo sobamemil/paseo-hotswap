@@ -66,6 +66,20 @@ export function parseResetTimestamp(text: string, observedAt: Date): Date | null
   return clock && (clock[5] || clock[6]) ? wallClock(clock, observedAt) : null;
 }
 
+const MAX_SIGNAL_CODE_POINTS = 4096;
+
+function boundedSignal(text: string) {
+  if (text.length <= MAX_SIGNAL_CODE_POINTS) return text;
+  // Stop iterating at the limit without allocating a copy of the entire diagnostic.
+  let end = 0;
+  let count = 0;
+  for (const point of text) {
+    end += point.length;
+    if (++count === MAX_SIGNAL_CODE_POINTS) break;
+  }
+  return text.slice(0, end);
+}
+
 const paymentStatus = /(?<![\\/])\b(?:HTTP(?:\/\d+(?:\.\d+)?)?|status|code)(?:\s*:\s*|\s+)\(?402\b(?!:\d)|\bError:\s*402:|\b(?:billing|payment|usage|balance)(?:\s+failed)?\s*\(402\)|(?:\b402|\(402\))(?::\s*|\s+)(?:billing|payment|usage|balance)\b/i;
 const contextError = /\b(?:context (?:length|window)|(?:prompt|input) (?:is )?too long|maximum context|too many tokens)\b/i;
 const patterns: [LimitReason, RegExp][] = [
@@ -75,12 +89,12 @@ const patterns: [LimitReason, RegExp][] = [
   ["quota_exhausted", /\b(?:quota (?:has been )?(?:reached|exceeded|exhausted)|exceeded (?:your )?(?:current |daily |monthly )?quota|resource exhausted|usage limit (?:reached|exceeded)|(?:5|five) ?(?:hours?|h) (?:usage )?limit|you(?:['’]?ve| have)? (?:hit|reached) your (?:usage |session |daily |5 hour |five hour )?limit)\b/i],
   ["rate_limit", /\b(?:rate limit(?:ed|ing)?|too many requests|429)\b/i],
   ["provider_overload", /\b(?:overloaded|529|503|service unavailable|temporarily unavailable|(?:at |over )?capacity)\b/i],
-  ["provider_unreachable", /\b(?:ECONNREFUSED|ENOTFOUND|ETIMEDOUT|socket hang up|unresponsive acp process|failed to connect|unknown model key [^:]+: model not found)\b/i],
+  ["provider_unreachable", /\b(?:ECONNREFUSED|ENOTFOUND|ETIMEDOUT|socket hang up|unresponsive acp process|failed to connect|unknown model key [^:\n]{1,200}: model not found)\b/i],
 ];
 
 // Without an error event, require an explicit error prefix or a provider notice.
 // HTTP labels and status numbers alone never establish that a completed turn failed.
-const stopNotice = /^(?:\[System Error\]|Error:|unknown model key [\w.-]+: model not found|(?:Usage )?balance exhausted|You(?:['’]?ve| have)\s+(?:hit|reached)|(?:Monthly|Weekly|Daily|Session|Usage|Rate)\s+(?:allowance|limit|quota)|Quota\s+(?:exceeded|reached|exhausted)|Too many requests|Service unavailable|Temporarily unavailable|Overloaded|Insufficient quota|Credit balance|Spending cap|Budget\s+(?:reached|exceeded|exhausted))(?=$|[\s.,:!(])/i;
+const stopNotice = /^(?:\[System Error\]|Error:|unknown model key [\w.-]{1,200}: model not found|(?:Usage )?balance exhausted|You(?:['’]?ve| have)\s+(?:hit|reached)|(?:Monthly|Weekly|Daily|Session|Usage|Rate)\s+(?:allowance|limit|quota)|Quota\s+(?:exceeded|reached|exhausted)|Too many requests|Service unavailable|Temporarily unavailable|Overloaded|Insufficient quota|Credit balance|Spending cap|Budget\s+(?:reached|exceeded|exhausted))(?=$|[\s.,:!(])/i;
 
 function isStopNotice(text: string) {
   const message = text.trim();
@@ -105,27 +119,28 @@ export function detectLimitFailure(params: {
   if (outcome.kind === "canceled") return null;
   const signals: string[] = [];
   const addCode = (code?: string) => {
-    if (code) signals.push(code === "402" ? "HTTP 402" : code);
+    if (code) signals.push(code === "402" ? "HTTP 402" : boundedSignal(code));
   };
   if (outcome.kind === "failed") {
     addCode(outcome.error.code);
-    signals.push(outcome.error.message);
+    signals.push(boundedSignal(outcome.error.message));
   }
   const items = turnItems.filter(isItem);
   for (const item of items) {
     if (item.type !== "error" && !(item.type === "notification" && item.level !== "info")) continue;
     if (typeof item.code === "string") addCode(item.code);
-    if (typeof item.message === "string") signals.push(item.message);
-    else if (typeof item.text === "string") signals.push(item.text);
+    if (typeof item.message === "string") signals.push(boundedSignal(item.message));
+    else if (typeof item.text === "string") signals.push(boundedSignal(item.text));
   }
   const closing = items.at(-1);
   if (closing?.type === "assistant_message" && typeof closing.text === "string") {
-    if (outcome.kind === "failed" || (!items.some(item => item.type === "tool_call") && isStopNotice(closing.text))) {
-      signals.push(closing.text);
+    const text = boundedSignal(closing.text);
+    if (outcome.kind === "failed" || (!items.some(item => item.type === "tool_call") && isStopNotice(text))) {
+      signals.push(text);
     }
   }
   const raw = signals.join("\n");
-  const normalized = raw.replace(/[_-]+/g, " ").replace(/\s+/g, " ");
+  const normalized = raw.replace(/[_-]+/g, " ").replace(/[^\S\n]+/g, " ");
   if (contextError.test(normalized)) return null;
   for (const [reason, pattern] of patterns) {
     if (reason === "provider_overload" && !includeOverload) continue;

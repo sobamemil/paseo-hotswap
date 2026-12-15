@@ -193,3 +193,30 @@ for (const message of ["src/status:402:17: unexpected token", "src/code:402:3", 
   "status:402:17", "code:402:3", "src\\code:402"]) {
   test("ignore file coordinates in " + message, () => assert.equal(failed(message), null));
 }
+
+test("catalog key matching is bounded to 200 characters", () => {
+  const message = (length: number) => "unknown model key " + "a".repeat(length) + ": model not found";
+  assert.equal(failed(message(200))?.reason, "provider_unreachable");
+  assert.equal(failed(message(201)), null);
+});
+
+test("every error signal is limited to the first 4096 Unicode code points", () => {
+  const prefix = "😀".repeat(4096);
+  const text = prefix + " HTTP 402";
+  assert.equal(failed(text), null);
+  assert.equal(failed("failure", text), null);
+  assert.equal(completed({ type: "error", code: text }), null);
+  assert.equal(completed({ type: "notification", level: "warning", text }), null);
+  assert.equal(detectLimitFailure({ outcome: { kind: "failed", error: { message: "failure" } },
+    turnItems: [{ type: "assistant_message", text }] }), null);
+  assert.equal(failed("😀".repeat(4087) + " HTTP 402")?.reason, "spend_cap");
+});
+
+test("a 1 MiB catalog diagnostic is processed in under 100 ms", () => {
+  const text = "unknown model key ".repeat(60000).slice(0, 1024 * 1024);
+  const start = performance.now();
+  const result = failed(text);
+  const elapsed = performance.now() - start;
+  assert.equal(result, null);
+  assert(elapsed < 100, "detector took " + elapsed.toFixed(2) + " ms");
+});
