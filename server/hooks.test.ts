@@ -1635,3 +1635,58 @@ test("midflight pre-swap probe skips local healthCheckUrl candidates and falls b
   assert.equal(created[0].config.provider, "beta/m2");
   assert.equal(store.isCoolingDown("beta", "m2"), null);
 });
+
+test("registration warms usage and catalog once when the API is available", async t => {
+  const { services, paseo } = await fixture(t);
+  const usage = t.mock.method(services.usageReader, "assess");
+  const catalog = t.mock.method(services.healthProber, "getCatalogProviders");
+  const server = { paseo, addHook: () => () => {} };
+  const cleanup = registerHooks(server, services);
+  t.after(cleanup);
+  await delay(0);
+  assert.equal(usage.mock.callCount(), 1);
+  assert.equal(catalog.mock.callCount(), 1);
+});
+
+test("without a registration API the first hook warms both caches only once", async t => {
+  const { services, invoke, agent } = await fixture(t);
+  const usage = t.mock.method(services.usageReader, "assess");
+  const catalog = t.mock.method(services.healthProber, "getCatalogProviders");
+  await invoke("agent.create.after", { agent });
+  await invoke("agent.create.after", { agent });
+  await delay(0);
+  assert.equal(usage.mock.callCount(), 1);
+  assert.equal(catalog.mock.callCount(), 1);
+});
+
+for (const elapsed of [1500, 1600, 6000]) {
+  test("slow usage " + (elapsed === 1500 ? "without" : "with") + " cooldown at " + elapsed + "ms", async t => {
+    const { invoke, services, cool, dir, store } = await fixture(t);
+    if (elapsed !== 1500) await cool();
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    services.usageReader.assess = async (_, provider) => {
+      if (provider === "beta") await gate;
+      return { exhausted: provider === "alpha", remainingPct: 80, resetsAt: null, detail: "" };
+    };
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const pending = invoke("agent.create.before", {
+      request: { workspaceId: null, config: { provider: "alpha", model: "m1", cwd: dir } },
+    });
+    await new Promise<void>(resolve => setImmediate(resolve));
+    t.mock.timers.tick(1500);
+    await new Promise<void>(resolve => setImmediate(resolve));
+    t.mock.timers.tick(elapsed - 1500);
+    if (elapsed !== 1600) assert.equal(await pending, undefined);
+    release();
+    const result = await pending;
+    t.mock.timers.reset();
+    if (elapsed === 1600) {
+      assert.equal(result?.config.provider, "beta");
+      await eventually(() => store.listHistory().some(row => row.kind === "preflight_reroute"));
+    } else {
+      await delay(10);
+      assert.equal(store.listHistory().some(row => row.kind === "preflight_reroute"), false);
+    }
+  });
+}

@@ -10,7 +10,7 @@ import { buildCatalog } from "./server/catalog";
 import { createCooldownStore } from "./server/cooldown-store";
 import { pruneHandoffs, redactSecrets } from "./server/handoff";
 import { createHealthProber } from "./server/health-probe";
-import { registerHooks } from "./server/hooks";
+import { createPreflightWarmer, registerHooks } from "./server/hooks";
 import { createRecoveryProber } from "./server/recovery-probe";
 import { createRecoveryScheduler } from "./server/recovery-scheduler";
 import { evaluateAllTiersHealth, evaluateRoute } from "./server/router-engine";
@@ -36,7 +36,8 @@ export default function contribute(server: PluginServerContext) {
     systemPrompts: new Map<string, string>() };
   const recovery = createRecoveryScheduler(hookServices);
   void loaded.then(() => recovery.sync()).catch(() => undefined);
-  const unregister = registerHooks(server, { ...hookServices, recovery });
+  const warm = createPreflightWarmer(hookServices);
+  const unregister = registerHooks(server, { ...hookServices, recovery }, warm);
   const listeners = new Set<() => void>();
   const unsubscribe = preferences.subscribe(() => {
     healthProber.invalidate();
@@ -46,6 +47,7 @@ export default function contribute(server: PluginServerContext) {
   });
 
   server.handle(getCatalogRpc, async ({ refresh }, { paseo }) => {
+    warm(paseo);
     recovery.attachPaseo(paseo);
     return {
       providers: await buildCatalog(paseo, healthProber, { forceRefresh: refresh }),
@@ -53,15 +55,18 @@ export default function contribute(server: PluginServerContext) {
     };
   });
   server.handle(getAgentRouteRpc, async ({ agentId }, { paseo }) => {
+    warm(paseo);
     recovery.attachPaseo(paseo);
     return readAgentRoute(paseo, agentId);
   });
   server.handle(suggestTiersRpc, async ({ refresh, preset }, { paseo }) => {
+    warm(paseo);
     recovery.attachPaseo(paseo);
     const providers = await buildCatalog(paseo, healthProber, { forceRefresh: refresh });
     return suggestStarterTiers(providers, preset ?? "tier");
   });
   server.handle(getStateRpc, async ({ refreshHealth }, { paseo }) => {
+    warm(paseo);
     recovery.attachPaseo(paseo);
     const settings = await getSettings();
     const catalog = await buildCatalog(paseo, healthProber, { forceRefresh: refreshHealth });
@@ -105,6 +110,7 @@ export default function contribute(server: PluginServerContext) {
     return { key, expiresAt };
   });
   server.handle(testRouteRpc, async (request, { paseo }) => {
+    warm(paseo);
     recovery.attachPaseo(paseo);
     const settings = await getSettings();
     const catalog = await buildCatalog(paseo, healthProber);
@@ -118,8 +124,9 @@ export default function contribute(server: PluginServerContext) {
       reason: redactSecrets(decision.reason), checked: decision.checked,
     };
   });
-  server.handle(changesSubscription, (_input, { push, signal }) => {
+  server.handle(changesSubscription, (_input, { push, signal, paseo }) => {
     if (signal.aborted) return;
+    warm(paseo);
     const offChange = store.onChange(revision => { void push({ revision }).catch(() => undefined); });
     const offHandoff = store.onHandoff(handoff => {
       void push({ revision: store.getRevision(), handoff }).catch(() => undefined);

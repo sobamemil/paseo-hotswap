@@ -13,6 +13,9 @@ import { computeCooldownExpiry, detectLimitFailure } from "./limit-detector";
 import { evaluateRoute, findTierForRequest } from "./router-engine";
 import type { RecoveryScheduler } from "./recovery-scheduler";
 
+const PREFLIGHT_TIMEOUT_MS = 1500;
+const PREFLIGHT_HARD_CAP_MS = 6000;
+
 type BeforeCreate = PluginHookRequests["agent.create.before"];
 type Turn = PluginHookEvents["agent.turn.after"];
 export interface HookServices extends RoutingServices {
@@ -52,7 +55,31 @@ function background(operation: () => Promise<unknown>) {
   void Promise.resolve().then(operation).catch(() => undefined);
 }
 
-export function registerHooks(server: Pick<PluginServerContext, "addHook">, services: HookServices) {
+// The SDK normally supplies Paseo only in hook and RPC contexts.
+export function createPreflightWarmer({ getSettings, healthProber, usageReader }: HookServices) {
+  let started = false;
+  return (paseo: PaseoApi, cwd?: string) => {
+    if (started) return;
+    started = true;
+    background(async () => {
+      const settings = await getSettings();
+      if (!settings.enabled || !settings.preflightEnabled) return;
+      background(() => healthProber.getCatalogProviders(paseo, { cwd }));
+      // One assessment populates the shared usage snapshot for all providers.
+      const first = settings.tiers.flatMap(tier => tier.candidates).find(c => c.enabled);
+      if (settings.usePaseoUsageApi && first) {
+        await usageReader.assess(paseo, first.provider, first.model, settings.minRemainingPct,
+          { timeoutMs: PREFLIGHT_HARD_CAP_MS });
+      }
+    });
+  };
+}
+
+export function registerHooks(
+  server: Pick<PluginServerContext, "addHook"> & { paseo?: PaseoApi },
+  services: HookServices, warm = createPreflightWarmer(services),
+) {
+  if (server.paseo) warm(server.paseo);
   const { getSettings, store, healthProber, usageReader } = services;
   const pending = new Map<string, { prompt: string; expires: number }>();
   const prompts = services.systemPrompts ?? new Map<string, string>();
@@ -67,7 +94,7 @@ export function registerHooks(server: Pick<PluginServerContext, "addHook">, serv
   const expiryTimer = setInterval(expirePending, 60_000);
   expiryTimer.unref();
 
-  async function decide(request: BeforeCreate, paseo: PaseoApi) {
+  async function decide(request: BeforeCreate, paseo: PaseoApi, onModel: (model: string) => void) {
     const { config } = request;
     const settings = await getSettings();
     if (!settings.enabled || !settings.preflightEnabled) return;
@@ -76,6 +103,7 @@ export function registerHooks(server: Pick<PluginServerContext, "addHook">, serv
     if (!provider) return;
     const model = config.model?.trim() || defaultModel(catalog, provider);
     if (!model) return;
+    onModel(model);
     const decision = await evaluateRoute({
       request: { provider, model, cwd, modeId: config.modeId, thinkingOptionId: config.thinkingOptionId },
       settings, store, healthProber, usageReader, catalog, paseo, cwd,
@@ -97,10 +125,20 @@ export function registerHooks(server: Pick<PluginServerContext, "addHook">, serv
     let timer: ReturnType<typeof setTimeout> | undefined;
     try {
       // Keep evaluation side-effect free: a late resolution must not report a reroute.
-      const timeout = new Promise<undefined>(resolve => { timer = setTimeout(() => resolve(undefined), 1500); });
-      const result = await Promise.race([decide(request, paseo), timeout]);
+      const { provider } = request.config;
+      let model = request.config.model?.trim();
+      const decisionPromise = decide(request, paseo, resolved => { model = resolved; });
+      const timedOut = Symbol("timeout");
+      const timeout = (ms: number) => new Promise<typeof timedOut>(resolve => {
+        timer = setTimeout(() => resolve(timedOut), ms);
+      });
+      let result = await Promise.race([decisionPromise, timeout(PREFLIGHT_TIMEOUT_MS)]);
       if (disposed || signal.aborted) return;
-      if (!result) return cached;
+      if (result === timedOut && provider && model && store.isCoolingDown(provider, model)) {
+        result = await Promise.race([decisionPromise, timeout(PREFLIGHT_HARD_CAP_MS - PREFLIGHT_TIMEOUT_MS)]);
+      }
+      if (disposed || signal.aborted) return;
+      if (!result || result === timedOut) return cached;
       const { fromKey, decision } = result;
       const { target, action, tier } = decision;
       const details = { fromKey, tierId: tier?.id ?? null, reason: redactSecrets(decision.reason),
@@ -250,11 +288,13 @@ export function registerHooks(server: Pick<PluginServerContext, "addHook">, serv
 
   const removers = [
     server.addHook("agent.create.before", async ({ request }, { paseo, signal }) => {
+      warm(paseo, request.config.cwd);
       recovery?.attachPaseo(paseo);
       return before(request, paseo, signal);
     }),
     server.addHook("agent.open.before", async ({ request }, { paseo, signal }) => {
       if (disposed || signal.aborted || request.purpose !== "interactive") return;
+      warm(paseo);
       recovery?.attachPaseo(paseo);
       const sourceId = request.metadata[NS + "failbackFrom"];
       if (request.metadata[NS + "pinned"] !== true || typeof sourceId !== "string" || !sourceId) return;
@@ -265,6 +305,7 @@ export function registerHooks(server: Pick<PluginServerContext, "addHook">, serv
       return { ...request, appendSystemPrompt: [...(request.appendSystemPrompt ?? []), context] };
     }),
     server.addHook("agent.create.after", async ({ agent }, { paseo }) => {
+      warm(paseo);
       recovery?.attachPaseo(paseo);
       const metadata = agent.metadata;
       if (metadata[NS + "probe"] === true) return;
@@ -289,6 +330,7 @@ export function registerHooks(server: Pick<PluginServerContext, "addHook">, serv
       }
     }),
     server.addHook("agent.turn.after", async (event, { paseo }) => {
+      warm(paseo);
       recovery?.attachPaseo(paseo);
       if (event.agent.metadata[NS + "probe"] === true) return;
       if (event.outcome.kind === "canceled") {
