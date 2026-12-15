@@ -278,7 +278,7 @@ test("catalog tiers beat mode names and explicit overrides never escalate read-o
   assert.equal(select("build"), "accept-edits");
   assert.equal(select("build", "missing"), "accept-edits");
   for (const mode of ["full-access", "worker"]) {
-    assert.equal(select("build", mode), mode);
+    assert.equal(select("build", mode), "accept-edits");
     for (const readOnly of ["plan", "reviewer", "audit"]) {
       assert.equal(select(readOnly, mode), undefined);
     }
@@ -288,7 +288,7 @@ test("catalog tiers beat mode names and explicit overrides never escalate read-o
   assert.equal(select("plan", "reviewer"), undefined);
   clone[1].modes = [];
   assert.equal(select("plan", "reviewer"), undefined);
-  assert.equal(select("build", "full-access"), "full-access");
+  assert.equal(select("build", "full-access"), undefined);
   assert.equal(select("default", "worker"), undefined);
 });
 
@@ -397,4 +397,19 @@ test("explicit writable targets cannot turn a safe default into a broader mode",
     providers[1].modes = [{ id: modeId, label: modeId, permissionTier: "safe" }];
     assert.equal(resolveTargetMode({ ...source, modeId: "default" }, { ...alternative, modeId }, providers), undefined);
   }
+});
+
+test("build rejects unknown configured ranks with or without a catalog", () => {
+  const providers = structuredClone(catalog);
+  const request = { ...source, modeId: "build" };
+  const candidate = { ...alternative, modeId: "custom" };
+  providers[1].modes = [{ id: "custom", label: "Custom" }, { id: "plan", label: "Plan" }];
+  assert.equal(resolveTargetMode(request, candidate, providers), "plan");
+  assert.equal(resolveTargetMode(request, candidate), undefined);
+});
+
+test("plan stays read-only when full-access is configured", () => {
+  const providers = structuredClone(catalog);
+  providers[1].modes.push({ id: "full-access", label: "Full", isUnattended: true });
+  assert.equal(resolveTargetMode(source, { ...alternative, modeId: "full-access" }, providers), "reviewer");
 });

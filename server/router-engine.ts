@@ -79,13 +79,11 @@ export function resolveTargetMode(
   const modes = providerInfo(catalog, candidate.provider)?.modes ?? [];
   const readOnly = isReadOnlyMode(from, origin);
   const limit = readOnly ? 0 : modeRank(from, source) ?? 1;
-  if (limit > 1 && candidate.modeId) {
-    if (!modes.length || modes.some(mode => mode.id === candidate.modeId)) {
-      return candidate.modeId;
-    }
-  }
   if (!modes.length) {
-    return undefined;
+    if (limit <= 1 || !candidate.modeId) return undefined;
+    const rank = modeRank(candidate.modeId);
+    return rank !== undefined && rank <= limit && !(rank === 4 && source?.isUnattended === false)
+      ? candidate.modeId : undefined;
   }
 
   const compatible = modes.filter(mode => {
