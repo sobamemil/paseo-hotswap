@@ -36,30 +36,41 @@ export function TimelineNotice({ theme, layout, host, item, openScreen }: Notice
   const { colors } = theme;
   const { kind, fromKey, toKey, tierName, reason, replacementAgentId } = item.data;
   const exhausted = kind === "exhausted" || kind === "midflight_exhausted";
+  const recovery = kind === "priority_failback" || kind === "quota_recovered";
+  const route = (fromKey === toKey ? [fromKey] : [fromKey, toKey])
+    .filter((key): key is string => Boolean(key))
+    .map(key => resolveFriendlyKey(providers, key))
+    .join(" → ");
+  const detail = reason.trim();
   return (
-    <View style={{
-      backgroundColor: colors.surface1, borderWidth: 1, borderColor: colors.border,
-      borderRadius: 12, padding: layout.compact ? 10 : 14, gap: 8,
-    }}>
-      <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
-        <Icon name={exhausted ? "ShieldAlert" : "Shuffle"} size={16}
-          color={exhausted ? colors.statusWarning : colors.accent} />
-        <Text style={{ flexShrink: 1, fontWeight: "600", color: colors.foreground }}>
-          {t(`timeline.${kind}`)}{tierName ? " · " + tierName : ""}
+    <View style={{ paddingVertical: 6, gap: 4 }}>
+      <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+        <Icon name={exhausted ? "ShieldAlert" : "ArrowLeftRight"} size={13}
+          color={exhausted ? colors.statusWarning : recovery ? colors.accent : colors.foregroundMuted} />
+        <Text numberOfLines={layout.compact ? undefined : 1}
+          style={{ flexShrink: 1, minWidth: 0, color: colors.foregroundMuted, fontSize: 12.5 }}>
+          {!!tierName && <Text style={{ fontWeight: "600" }}>{`[${tierName}] `}</Text>}
+          {t(`timeline.${kind}`)}
+          {!!route && <>: <Text style={{ color: colors.foreground, fontWeight: "500" }}>{route}</Text></>}
         </Text>
+        <View style={{ flex: 1, minWidth: 16, height: 1, backgroundColor: colors.border, opacity: 0.7 }} />
+        {!!replacementAgentId && (
+          <Pressable accessibilityRole="button" accessibilityLabel={t("timeline.open")} hitSlop={8}
+            onPress={() => openScreen({ screenId: "status", params: { agentId: replacementAgentId } })}
+            style={({ pressed }) => ({
+              flexDirection: "row", alignItems: "center", gap: 4, opacity: pressed ? 0.7 : 1,
+              paddingHorizontal: 9, paddingVertical: 3, borderRadius: 999,
+              backgroundColor: colors.surface2, borderWidth: 1, borderColor: colors.border,
+            })}>
+            <Icon name="ArrowUpRight" size={12} color={colors.foreground} />
+            <Text style={{ color: colors.foreground, fontSize: 11.5, fontWeight: "600" }}>{t("timeline.open")}</Text>
+          </Pressable>
+        )}
       </View>
-      <RouteLine from={fromKey} to={toKey} providers={providers} colors={colors} compact={layout.compact} />
-      {!!reason && <Text style={{ color: colors.foregroundMuted, fontSize: 13 }}>{friendlyReason(reason, t)}</Text>}
-      {Boolean(replacementAgentId) && (
-        <Pressable accessibilityRole="button" onPress={() => openScreen({
-          screenId: "status", params: replacementAgentId ? { agentId: replacementAgentId } : undefined,
-        })} style={({ pressed }) => ({
-          alignSelf: "flex-start", backgroundColor: colors.accent, opacity: pressed ? 0.7 : 1,
-          paddingHorizontal: 12, minHeight: 40, flexDirection: "row", alignItems: "center", gap: 8, borderRadius: 9,
-        })}>
-          <Icon name="ArrowUpRight" size={15} color={colors.accentForeground} />
-          <Text style={{ color: colors.accentForeground, fontWeight: "600" }}>{t("timeline.open")}</Text>
-        </Pressable>
+      {!!detail && (
+        <Text numberOfLines={2} style={{ paddingLeft: 19, color: colors.foregroundMuted, fontSize: 11.5 }}>
+          {friendlyReason(detail, t)}
+        </Text>
       )}
     </View>
   );
