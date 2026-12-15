@@ -106,3 +106,27 @@ test("completed replies must be standalone error notices, not explanations or co
   assert.equal(detectLimitFailure({ outcome: { kind: "failed", error: { message: "failed" } },
     turnItems: [reply("diagnostic ".repeat(100) + "```HTTP 429```")] })?.reason, "rate_limit");
 });
+
+for (const prefix of ["agent executor error: generating and executing", "failed to construct executor"]) {
+  const message = prefix + ": unknown model key MODEL_PLACEHOLDER_M535: model not found";
+  test("catalog failure in outcome: " + prefix, () => {
+    assert.equal(failed(message)?.reason, "provider_unreachable");
+  });
+  test("catalog failure in system notice: " + prefix, () => {
+    assert.equal(completed({ type: "assistant_message", text: "[System Error] " + message })?.reason,
+      "provider_unreachable");
+  });
+}
+
+for (const message of ["HTTP 402 usage balance exhausted", "402", "balance exhausted", "usage balance exhausted"]) {
+  test("spend cap: " + message, () => {
+    assert.equal(failed(message)?.reason, "spend_cap");
+    assert.equal(completed({ type: "assistant_message", text: message })?.reason, "spend_cap");
+  });
+}
+
+test("ignore longer numbers and discussion of model errors after tools", () => {
+  for (const message of ["request 1402", "HTTP 4020", "id A402B"]) assert.equal(failed(message), null);
+  assert.equal(completed({ type: "tool_call" },
+    { type: "assistant_message", text: "The model not found error can occur during catalog reloads." }), null);
+});

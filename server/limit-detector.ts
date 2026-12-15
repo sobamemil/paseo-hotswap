@@ -70,16 +70,16 @@ const contextError = /\b(?:context (?:length|window)|(?:prompt|input) (?:is )?to
 const patterns: [LimitReason, RegExp][] = [
   ["monthly_allowance", /\b(?:monthly\b.{0,120}\b(?:allowance|quota|limit)|reached your monthly)\b/i],
   ["weekly_limit", /\bweekly (?:usage )?(?:limit|quota)\b/i],
-  ["spend_cap", /\b(?:spend(?:ing)? (?:cap|limit)|budget (?:reached|exceeded|exhausted)|out of (?:usage )?credits|credit balance|insufficient quota|payment required)\b/i],
+  ["spend_cap", /\b(?:spend(?:ing)? (?:cap|limit)|budget (?:reached|exceeded|exhausted)|out of (?:usage )?credits|credit balance|balance exhausted|402|insufficient quota|payment required)\b/i],
   ["quota_exhausted", /\b(?:quota (?:has been )?(?:reached|exceeded|exhausted)|exceeded (?:your )?(?:current |daily |monthly )?quota|resource exhausted|usage limit (?:reached|exceeded)|(?:5|five) ?(?:hours?|h) (?:usage )?limit|you(?:['’]?ve| have)? (?:hit|reached) your (?:usage |session |daily |5 hour |five hour )?limit)\b/i],
   ["rate_limit", /\b(?:rate limit(?:ed|ing)?|too many requests|429)\b/i],
   ["provider_overload", /\b(?:overloaded|529|503|service unavailable|temporarily unavailable|(?:at |over )?capacity)\b/i],
-  ["provider_unreachable", /\b(?:ECONNREFUSED|ENOTFOUND|ETIMEDOUT|socket hang up|unresponsive acp process|failed to connect)\b/i],
+  ["provider_unreachable", /\b(?:ECONNREFUSED|ENOTFOUND|ETIMEDOUT|socket hang up|unresponsive acp process|failed to connect|unknown model key [^:]+: model not found)\b/i],
 ];
 
 // Completed turns may legitimately discuss provider failures. Only a short
 // standalone stop notice is evidence without an error event.
-const stopNotice = /^(?:\[System Error\]|Error:|HTTP\s+\d{3}|You(?:['’]?ve| have)\s+(?:hit|reached)|(?:Monthly|Weekly|Daily|Session|Usage|Rate)\s+(?:allowance|limit|quota)|Quota\s+(?:exceeded|reached|exhausted)|Too many requests|Service unavailable|Temporarily unavailable|Overloaded|Insufficient quota|Credit balance|Spending cap|Budget\s+(?:reached|exceeded|exhausted))(?=$|[\s.,:!(])/i;
+const stopNotice = /^(?:\[System Error\]|Error:|402|(?:Usage )?balance exhausted|HTTP\s+\d{3}|You(?:['’]?ve| have)\s+(?:hit|reached)|(?:Monthly|Weekly|Daily|Session|Usage|Rate)\s+(?:allowance|limit|quota)|Quota\s+(?:exceeded|reached|exhausted)|Too many requests|Service unavailable|Temporarily unavailable|Overloaded|Insufficient quota|Credit balance|Spending cap|Budget\s+(?:reached|exceeded|exhausted))(?=$|[\s.,:!(])/i;
 
 function isStopNotice(text: string) {
   const message = text.trim();
