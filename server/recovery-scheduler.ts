@@ -17,7 +17,8 @@ import { computeCooldownExpiry, type LimitDetection } from "./limit-detector";
 import { createRecoveryProber, type RecoveryProber } from "./recovery-probe";
 import { refreshUsage } from "./usage-refresh";
 import {
-  assessCandidateHealth, isReadOnlyMode, resolveTargetMode, resolveTargetThinking,
+  assessCandidateHealth, readInheritedModeCeiling, requiresTargetMode,
+  resolveTargetMode, resolveTargetThinking, sourceModeCeiling, type RouteRequest,
 } from "./router-engine";
 import type { UsageResetObservation } from "./usage-reader";
 
@@ -632,18 +633,22 @@ export function createRecoveryScheduler(options: RecoverySchedulerOptions): Reco
   }): Promise<{
     candidate: RouteCandidate;
     modeId: string | undefined;
+    modeCeiling: number;
     thinkingOptionId: string | undefined;
   } | null> {
     const { paseo, settings, catalog, tier, snapshot, currentProvider, currentModel, maxCandidateIndex } = params;
-    const request = {
+    const inheritedModeCeiling = readInheritedModeCeiling(
+      snapshot.metadata, { provider: currentProvider, modeId: snapshot.currentModeId ?? undefined }, catalog,
+    );
+    const request: RouteRequest = {
       provider: currentProvider,
       model: currentModel,
       modeId: snapshot.currentModeId ?? undefined,
       thinkingOptionId: snapshot.thinkingOptionId ?? undefined,
       cwd: snapshot.cwd,
+      ...(inheritedModeCeiling !== undefined ? { maxModeRank: inheritedModeCeiling } : {}),
     };
-    const originProvider = catalog.find(provider => provider.id.toLowerCase() === currentProvider.toLowerCase());
-    const readOnly = isReadOnlyMode(request.modeId, originProvider);
+    const nextModeCeiling = sourceModeCeiling(request, catalog);
     const upperBound = Math.min(maxCandidateIndex, tier.candidates.length);
     for (let index = 0; index < upperBound; index++) {
       const candidate = tier.candidates[index];
@@ -651,8 +656,8 @@ export function createRecoveryScheduler(options: RecoverySchedulerOptions): Reco
         continue;
       }
       const modeId = resolveTargetMode(request, candidate, catalog);
-      const targetModes = catalog.find(provider => provider.id.toLowerCase() === candidate.provider.toLowerCase())?.modes ?? [];
-      if (!modeId && (readOnly || targetModes.length > 0)) {
+      const targetProvider = catalog.find(provider => provider.id.toLowerCase() === candidate.provider.toLowerCase());
+      if (!modeId && requiresTargetMode(request, targetProvider, catalog)) {
         continue;
       }
       const health = await assessCandidateHealth({
@@ -697,6 +702,7 @@ export function createRecoveryScheduler(options: RecoverySchedulerOptions): Reco
       return {
         candidate,
         modeId,
+        modeCeiling: nextModeCeiling,
         thinkingOptionId: resolveTargetThinking(request, candidate, catalog),
       };
     }
@@ -862,6 +868,8 @@ export function createRecoveryScheduler(options: RecoverySchedulerOptions): Reco
           [NS + "tierId"]: tier.id,
           [NS + "routedFrom"]: fromKey,
           [NS + "routedTo"]: toKey,
+          [NS + "maxModeRank"]: selected.modeCeiling,
+          [NS + "routedModeId"]: selected.modeId ?? null,
           ...(nextTotal > 0 ? { [NS + "failbackResumesTotal"]: nextTotal } : {}),
           ...(resumeDecision.shouldResume ? {
             [NS + "failbackResumes"]: nextResumes,

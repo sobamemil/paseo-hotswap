@@ -1,4 +1,5 @@
 import type { PaseoApi } from "@getpaseo/client";
+import { METADATA_NS } from "../shared/constants";
 import type { RouterSettings } from "../shared/settings";
 import {
   candidateKey, type CandidateHealth, type CatalogMode, type CatalogProvider,
@@ -14,6 +15,8 @@ export interface RouteRequest {
   modeId?: string;
   thinkingOptionId?: string;
   cwd?: string;
+  /** Inherited upper permission rank (0 to 4) preserved across HotSwap hops and failbacks. */
+  maxModeRank?: number;
 }
 export interface RouteDecision {
   action: "unmatched" | "keep" | "reroute" | "exhausted";
@@ -73,15 +76,119 @@ export function isReadOnlyMode(id: string | undefined, provider?: CatalogProvide
   return planningId.test(id ?? "") || planningTier.test(source?.permissionTier ?? "");
 }
 
-function modeRank(id: string, mode?: CatalogMode): number | undefined {
+function targetModeRank(id: string, mode?: CatalogMode): number | undefined {
   const tier = mode?.permissionTier;
-  // Conflicting writable metadata disqualifies a target even if its name suggests planning.
-  if (mode?.isUnattended || /^(full-access|worker|allowall)$/i.test(id)) return 4;
-  if (tier === "dangerous" || /^auto$/i.test(id)) return 3;
-  if (tier === "moderate" || /^(build|accept-edits|code)$/i.test(id)) return 2;
+  // Conflicting writable metadata or broad names disqualify a target conservatively.
+  if (mode?.isUnattended || /^(full-access|worker|allow[-_]?all|bypass[-_]?permissions)$/i.test(id)) return 4;
+  if (tier === "dangerous") return 3;
+  if (tier === "moderate" || /^(build|accept[-_]?edits|code)$/i.test(id)) return 2;
+  if (/^auto$/i.test(id)) return 3;
   if (planningTier.test(tier ?? "") || planningId.test(id)) return 0;
   if (tier === "safe" || /^(default|safe)$/i.test(id)) return 1;
   return undefined;
+}
+
+function sourceModeRank(id: string, mode?: CatalogMode): number | undefined {
+  const tier = mode?.permissionTier;
+  // Never let a broad mode name promote a source above its declared catalog tier.
+  if (planningTier.test(tier ?? "") || planningId.test(id)) return 0;
+  if (tier === "safe") return 1;
+  if (tier === "moderate") return 2;
+  if (mode?.isUnattended) return 4;
+  if (tier === "dangerous") return 3;
+  if (tier !== undefined) return undefined;
+  const fallback = targetModeRank(id);
+  return mode?.isUnattended === false && fallback === 4 ? 3 : fallback;
+}
+
+function validModeRank(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isInteger(value) && value >= 0 && value <= 4 ? value : undefined;
+}
+
+function isTopmostWritableSourceMode(
+  from: string,
+  origin: CatalogProvider | undefined,
+  source: CatalogMode | undefined,
+  readOnly: boolean,
+  limit: number,
+): boolean {
+  if (!from || readOnly || !origin?.modes.length || !source || limit < 2 || source.isUnattended === false) {
+    return false;
+  }
+  return origin.modes.every(mode => {
+    const rank = targetModeRank(mode.id, mode);
+    return rank !== undefined && rank <= limit;
+  });
+}
+
+export function sourceModeCeiling(request: RouteRequest, catalog: Catalog = []): number {
+  const from = request.modeId ?? "";
+  const origin = providerInfo(catalog, request.provider);
+  const source = origin?.modes.find(mode => mode.id === from);
+  const readOnly = isReadOnlyMode(from, origin);
+  const baseLimit = readOnly ? 0 : sourceModeRank(from, source) ?? 1;
+  const current = isTopmostWritableSourceMode(from, origin, source, readOnly, baseLimit) ? 4 : baseLimit;
+  const inherited = validModeRank(request.maxModeRank);
+  return inherited !== undefined ? Math.min(inherited, current) : current;
+}
+
+export function readInheritedModeCeiling(
+  metadata: Record<string, unknown> | undefined,
+  request: Pick<RouteRequest, "provider" | "modeId">,
+  catalog: Catalog = [],
+): number | undefined {
+  if (!metadata) return undefined;
+  const inherited = validModeRank(metadata[METADATA_NS + "maxModeRank"]);
+  const routedMode = metadata[METADATA_NS + "routedModeId"];
+  const currentMode = request.modeId ?? "";
+  const origin = providerInfo(catalog, request.provider);
+  if (inherited !== undefined) {
+    // Only drop the inherited cap when both the recorded routed mode and the current mode
+    // are distinct, catalog-confirmed modes on this provider (indicating an explicit user switch).
+    if (
+      typeof routedMode === "string" && routedMode.length > 0 &&
+      currentMode.length > 0 && routedMode !== currentMode &&
+      origin?.modes.some(mode => mode.id === routedMode) &&
+      origin.modes.some(mode => mode.id === currentMode)
+    ) {
+      return undefined;
+    }
+    return inherited;
+  }
+  const hasLineage = [
+    metadata[METADATA_NS + "routedFrom"],
+    metadata[METADATA_NS + "handoffFrom"],
+    metadata[METADATA_NS + "failbackFrom"],
+  ].some(value => typeof value === "string" && value.length > 0);
+  if (!hasLineage) {
+    return undefined;
+  }
+  // Legacy HotSwap-routed chats created before maxModeRank was recorded cannot prove a higher
+  // original ceiling, so cap them at their current mode rank without topmost widening.
+  const source = origin?.modes.find(mode => mode.id === currentMode);
+  return isReadOnlyMode(currentMode, origin) ? 0 : sourceModeRank(currentMode, source) ?? 1;
+}
+
+export function requiresTargetMode(
+  request: RouteRequest, target: CatalogProvider | undefined, catalog: Catalog = [],
+): boolean {
+  const from = request.modeId ?? "";
+  const origin = providerInfo(catalog, request.provider);
+  const inherited = validModeRank(request.maxModeRank);
+  if (isReadOnlyMode(from, origin) || (target?.modes.length ?? 0) > 0) {
+    return true;
+  }
+  if (inherited !== undefined && inherited <= 1) {
+    return true;
+  }
+  if (!from) {
+    // An inherited cap still applies even when this hop cannot confirm its current mode.
+    return inherited !== undefined;
+  }
+  const source = origin?.modes.find(mode => mode.id === from);
+  const baseLimit = sourceModeRank(from, source) ?? 1;
+  const limit = inherited !== undefined ? Math.min(baseLimit, inherited) : baseLimit;
+  return limit <= 1;
 }
 
 export function resolveTargetMode(
@@ -90,28 +197,38 @@ export function resolveTargetMode(
   const from = request.modeId ?? "";
   const origin = providerInfo(catalog, request.provider);
   const source = origin?.modes.find(mode => mode.id === from);
-  const modes = providerInfo(catalog, candidate.provider)?.modes ?? [];
+  const target = providerInfo(catalog, candidate.provider);
+  const modes = target?.modes ?? [];
   const readOnly = isReadOnlyMode(from, origin);
-  const limit = readOnly ? 0 : modeRank(from, source) ?? 1;
+  const baseLimit = readOnly ? 0 : sourceModeRank(from, source) ?? 1;
+  const inherited = validModeRank(request.maxModeRank);
+  const limit = inherited !== undefined ? Math.min(baseLimit, inherited) : baseLimit;
   if (!modes.length) {
     if (limit <= 1 || !candidate.modeId) return undefined;
-    const rank = modeRank(candidate.modeId);
-    return rank !== undefined && rank <= limit && !(rank === 4 && source?.isUnattended === false)
-      ? candidate.modeId : undefined;
+    const rank = targetModeRank(candidate.modeId);
+    return rank !== undefined && rank <= limit ? candidate.modeId : undefined;
   }
 
   const compatible = modes.filter(mode => {
-    const rank = modeRank(mode.id, mode);
-    return rank !== undefined && rank <= limit && !(rank === 4 && source?.isUnattended === false);
+    const rank = targetModeRank(mode.id, mode);
+    return rank !== undefined && rank <= limit;
   });
   if (candidate.modeId) {
     const configured = compatible.find(mode => mode.id === candidate.modeId);
     if (configured) {
       return configured.id;
     }
+    const ceiling = sourceModeCeiling(request, catalog);
+    if (isTopmostWritableSourceMode(from, origin, source, readOnly, baseLimit)) {
+      const explicit = modes.find(mode => mode.id === candidate.modeId);
+      const rank = explicit ? targetModeRank(explicit.id, explicit) : undefined;
+      if (explicit && rank !== undefined && rank <= ceiling && !isReadOnlyMode(explicit.id, target)) {
+        return explicit.id;
+      }
+    }
   }
   for (let rank = limit; rank >= 0; rank--) {
-    const atRank = compatible.filter(mode => modeRank(mode.id, mode) === rank);
+    const atRank = compatible.filter(mode => targetModeRank(mode.id, mode) === rank);
     const matched = atRank.find(mode => mode.id === from) ?? atRank[0];
     if (matched) {
       return matched.id;
@@ -187,7 +304,8 @@ export async function evaluateRoute(input: RouteContext & {
   const checked: CandidateHealth[] = [];
   if (!initial) return { action: "unmatched", tier: null, target: null, reason: "No tier matches requested model", checked };
   const requested = keyFor(catalog, request.provider, request.model);
-  const readOnly = isReadOnlyMode(request.modeId, providerInfo(catalog, request.provider));
+  const readOnly = isReadOnlyMode(request.modeId, providerInfo(catalog, request.provider)) ||
+    validModeRank(request.maxModeRank) === 0;
   const seen = new Set<string>();
   for (const key of input.visitedKeys ?? []) {
     const split = key.indexOf("::");
@@ -206,7 +324,8 @@ export async function evaluateRoute(input: RouteContext & {
       if (seen.has(key) || !candidate.enabled) continue;
       seen.add(key);
       const modeId = resolveTargetMode(request, candidate, catalog);
-      if (candidate !== preferred && !modeId && (readOnly || providerInfo(catalog, candidate.provider)?.modes.length)) {
+      const targetProvider = providerInfo(catalog, candidate.provider);
+      if (candidate !== preferred && !modeId && requiresTargetMode(request, targetProvider, catalog)) {
         checked.push({ key: candidateKey(candidate.provider, candidate.model), provider: candidate.provider,
           model: candidate.model, status: "disabled",
           detail: readOnly ? "Target provider has no confirmed read-only mode" : "No compatible target permission mode",

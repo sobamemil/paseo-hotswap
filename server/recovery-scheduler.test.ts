@@ -145,7 +145,7 @@ async function fixture(t: TestContext, options: { usageRecheckIntervalMillisecon
   };
   const observeUsage = () => observe?.({ provider: "alpha", model: "high", resetsAt: new Date(resetAt).toISOString() });
   const fire = async () => { clock.now = resetAt + 100; await scheduler.tick(); };
-  return { scheduler, snapshot, settings, store, created, notices, controls, counts, assessed, clock, resetAt,
+  return { scheduler, snapshot, settings, store, catalog, created, notices, controls, counts, assessed, clock, resetAt,
     handoffsDir, blocked, exhausted, cooldown, observeUsage, fire, cursors };
 }
 
@@ -1081,4 +1081,94 @@ test("periodic usage recheck leaves overload and manual cooldowns alone", async 
     expiresAt: new Date(Date.now() + 60_000) });
   await until(() => f.assessed.count >= 3);
   assert.equal(f.store.listActive()[0]?.reason, "provider_overload");
+});
+
+test("failback from OpenCode build honors origin ceiling and fails closed on restricted or legacy sessions", async t => {
+  const cases = [
+    {
+      name: "origin bypassPermissions (ceiling 4) restores bypassPermissions",
+      sourceMode: "build",
+      extraMeta: { [NS + "maxModeRank"]: 4, [NS + "routedModeId"]: "build" },
+      expectedMode: "bypassPermissions",
+      expectedCeiling: 4,
+    },
+    {
+      name: "origin acceptEdits (ceiling 2) stays acceptEdits without widening",
+      sourceMode: "build",
+      extraMeta: { [NS + "maxModeRank"]: 2, [NS + "routedModeId"]: "build" },
+      expectedMode: "acceptEdits",
+      expectedCeiling: 2,
+    },
+    {
+      name: "legacy routed OpenCode build without maxModeRank fails closed at acceptEdits",
+      sourceMode: "build",
+      extraMeta: {},
+      expectedMode: "acceptEdits",
+      expectedCeiling: 2,
+    },
+    {
+      name: "user-narrowed OpenCode plan stays read-only plan even with prior ceiling 4",
+      sourceMode: "plan",
+      extraMeta: { [NS + "maxModeRank"]: 4, [NS + "routedModeId"]: "build" },
+      expectedMode: "plan",
+      expectedCeiling: 0,
+    },
+    {
+      name: "user-promoted OpenCode build after routed plan honors explicit bypassPermissions",
+      sourceMode: "build",
+      extraMeta: { [NS + "maxModeRank"]: 0, [NS + "routedModeId"]: "plan" },
+      expectedMode: "bypassPermissions",
+      expectedCeiling: 4,
+    },
+  ] as const;
+
+  for (const scenario of cases) {
+    const f = await fixture(t);
+    f.settings.tiers = [{
+      id: "group", name: "Orchestrator", localOnly: false, onAllExhausted: "keep_original", fallbackTierId: null,
+      candidates: [
+        { id: "c1", provider: "claude", model: "claude-opus-5-5", modeId: "bypassPermissions", enabled: true },
+        { id: "c2", provider: "opencode", model: "aistudio/gemini-4-neon", enabled: true },
+      ],
+    }];
+    f.catalog.splice(0, f.catalog.length,
+      CatalogProviderSchema.parse({
+        id: "claude", label: "Claude", status: "available",
+        models: [{ id: "claude-opus-5-5", label: "Claude Opus 5.5" }],
+        modes: [
+          { id: "plan", label: "Plan Mode", permissionTier: "planning" },
+          { id: "default", label: "Always Ask", permissionTier: "safe" },
+          { id: "acceptEdits", label: "Accept File Edits", permissionTier: "moderate" },
+          { id: "auto", label: "Auto mode", permissionTier: "moderate" },
+          { id: "bypassPermissions", label: "Bypass", permissionTier: "dangerous", isUnattended: true },
+        ],
+      }),
+      CatalogProviderSchema.parse({
+        id: "opencode", label: "OpenCode", status: "available",
+        models: [{ id: "aistudio/gemini-4-neon", label: "Gemini 4 Neon" }],
+        modes: [
+          { id: "build", label: "Build", permissionTier: "moderate" },
+          { id: "plan", label: "Plan", permissionTier: "planning" },
+        ],
+      }),
+    );
+    f.snapshot.provider = "opencode";
+    f.snapshot.model = "aistudio/gemini-4-neon";
+    f.snapshot.currentModeId = scenario.sourceMode;
+    f.snapshot.metadata = {
+      [NS + "tierId"]: "group",
+      [NS + "routedFrom"]: "claude::claude-opus-5-5",
+      ...scenario.extraMeta,
+    };
+    await f.store.setCooldown({
+      provider: "claude", model: "claude-opus-5-5", reason: "rate_limit", detail: "limit",
+      now: new Date(f.clock.now), expiresAt: new Date(f.resetAt), resetKnown: true,
+    });
+    await f.fire();
+    assert.equal(f.created.length, 1, scenario.name);
+    assert.equal(f.created[0].config.provider, "claude/claude-opus-5-5", scenario.name);
+    assert.equal(f.created[0].config.modeId, scenario.expectedMode, scenario.name);
+    assert.equal(f.created[0].metadata?.[NS + "maxModeRank"], scenario.expectedCeiling, scenario.name);
+    assert.equal(f.created[0].metadata?.[NS + "routedModeId"], scenario.expectedMode, scenario.name);
+  }
 });

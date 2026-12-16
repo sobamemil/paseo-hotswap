@@ -320,8 +320,20 @@ test("common credential patterns and private key blocks are stripped", () => {
   }
   assert.equal(redactSecrets("-----BEGIN RSA PRIVATE KEY-----\n" + sample + "\n-----END RSA PRIVATE KEY-----"), "[REDACTED]");
 });
+
+// A second hop inherits the safe ceiling even when its current mode is missing.
+function safeGamma(): CatalogProvider {
+  return {
+    id: "gamma", label: "Gamma", status: "available",
+    modes: [{ id: "default", label: "Default", permissionTier: "safe" }],
+    models: [{ id: "m3", label: "M3", aliases: [], thinkingOptions: [] }],
+  };
+}
+
 test("handoff uses a bound system prompt without carrying provider-specific fields", async t => {
-  const { cool, invoke, snapshot, agent, dir, turn, store, created, settings } = await fixture(t);
+  const { cool, invoke, snapshot, agent, dir, turn, store, created, settings, services, paseo } = await fixture(t);
+  const catalog = await services.healthProber.getCatalogProviders(paseo);
+  catalog.push(safeGamma());
   settings.tiers[0].candidates.push({ id: "three", provider: "gamma", model: "m3", enabled: true });
   const cooldown = await cool();
   const changed = await invoke("agent.create.before", { request: {
@@ -339,6 +351,8 @@ test("handoff uses a bound system prompt without carrying provider-specific fiel
   assert.equal(created[0].config.systemPrompt, "Example instructions.");
   // The bypassed model is healthy now, but it must not re-enter this route.
   assert.equal(created[0].config.provider, "gamma/m3");
+  assert.equal(created[0].config.modeId, "default");
+  assert.equal(created[0].metadata?.[NS + "maxModeRank"], 1);
   assert.deepEqual(created[0].metadata?.[NS + "visited"], ["alpha::m1", "beta::m2", "gamma::m3"]);
   assert.equal(created[0].config.options, undefined);
 });
@@ -626,7 +640,7 @@ async function relayFixture(
       getCatalogProviders: async () => [
         { id: "alpha", label: "Alpha", status: "available", modes: [], models: [{ id: "m1", label: "M1", aliases: [], thinkingOptions: [] }] },
         { id: "beta", label: "Beta", status: "available", modes: [], models: [{ id: "m2", label: "M2", aliases: [], thinkingOptions: [] }] },
-        { id: "gamma", label: "Gamma", status: "available", modes: [], models: [{ id: "m3", label: "M3", aliases: [], thinkingOptions: [] }] },
+        safeGamma(),
       ],
       invalidate() {},
     },
@@ -721,7 +735,9 @@ test("relay-back: multi-hop chain suppresses intermediate relay and relays final
   workerB.entries = [{ item: { type: "user_message", text: "cont" } }, { item: { type: "error", message: "HTTP 429" } }];
   await fireTurn("worker-b", { kind: "failed", error: { message: "HTTP 429" } }, "t1");
   await eventually(() => store.hasHandledTurn(JSON.stringify(["worker-b", "t1"])));
-  assert.ok(agentMap.has("worker-c"));
+  assert.equal(agentMap.has("worker-c"), true);
+  assert.equal(created[1].config.modeId, "default");
+  assert.equal(created[1].metadata?.[NS + "maxModeRank"], 1);
   // A late terminal event from the superseded agent must not beat the final result.
   await fireTurn("worker-b", { kind: "completed" }, "late");
   await delay(50);
@@ -1931,4 +1947,141 @@ test("midflight handoff forces a fresh Usage API read before choosing the swap t
   assert.equal(created.length, 1);
   // The first read is the preflight warm-up. The swap decision itself must bypass the cache.
   assert.equal(forced.at(-1), true);
+});
+
+test("preflight and midflight honor explicit bypassPermissions from OpenCode build while keeping plan read-only", async t => {
+  const { services, settings, invoke, turn, cool, dir, store, agent, snapshot, created } = await fixture(t);
+  settings.tiers = [{
+    id: "tier-orchestrator", name: "Orchestrator", localOnly: false, onAllExhausted: "keep_original", fallbackTierId: null,
+    candidates: [
+      { id: "c1", provider: "opencode", model: "aistudio/gemini-4-neon", enabled: true },
+      { id: "c2", provider: "claude", model: "claude-opus-5-5", modeId: "bypassPermissions", enabled: true },
+    ],
+  }];
+  const providers: CatalogProvider[] = [
+    {
+      id: "opencode", label: "OpenCode", status: "available",
+      modes: [
+        { id: "build", label: "Build", permissionTier: "moderate" },
+        { id: "plan", label: "Plan", permissionTier: "planning" },
+      ],
+      models: [{ id: "aistudio/gemini-4-neon", label: "Gemini 4 Neon", aliases: [], thinkingOptions: [] }],
+    },
+    {
+      id: "claude", label: "Claude", status: "available",
+      modes: [
+        { id: "plan", label: "Plan Mode", permissionTier: "planning" },
+        { id: "default", label: "Always Ask", permissionTier: "safe" },
+        { id: "acceptEdits", label: "Accept File Edits", permissionTier: "moderate" },
+        { id: "auto", label: "Auto mode", permissionTier: "moderate" },
+        { id: "bypassPermissions", label: "Bypass", permissionTier: "dangerous", isUnattended: true },
+      ],
+      models: [{ id: "claude-opus-5-5", label: "Claude Opus 5.5", aliases: [], thinkingOptions: [] }],
+    },
+  ];
+  services.healthProber.getCatalogProviders = async () => providers;
+
+  // Preflight: OpenCode build -> Claude bypassPermissions, OpenCode plan -> Claude plan.
+  await store.setCooldown({
+    provider: "opencode", model: "aistudio/gemini-4-neon", reason: "rate_limit", detail: "429",
+    expiresAt: new Date(Date.now() + 60_000), resetKnown: true,
+  });
+  const buildResult = await invoke("agent.create.before", {
+    request: { workspaceId: "ws", config: { provider: "opencode", model: "aistudio/gemini-4-neon", modeId: "build", cwd: dir } },
+  });
+  assert.equal(buildResult?.config.provider, "claude");
+  assert.equal(buildResult?.config.model, "claude-opus-5-5");
+  assert.equal(buildResult?.config.modeId, "bypassPermissions");
+
+  const planResult = await invoke("agent.create.before", {
+    request: { workspaceId: "ws", config: { provider: "opencode", model: "aistudio/gemini-4-neon", modeId: "plan", cwd: dir } },
+  });
+  assert.equal(planResult?.config.provider, "claude");
+  assert.equal(planResult?.config.modeId, "plan");
+
+  // Midflight handoff: OpenCode build hitting a limit hands off to Claude bypassPermissions.
+  await store.clearAllCooldowns();
+  assert.ok(typeof cool === "function");
+  agent.provider = "opencode";
+  snapshot.provider = "opencode";
+  snapshot.model = "aistudio/gemini-4-neon";
+  snapshot.currentModeId = "build";
+  await turn();
+  await eventually(() => store.hasHandledTurn(JSON.stringify([agent.id, "t1"])));
+  assert.equal(created.length, 1);
+  assert.equal(created[0].config.provider, "claude/claude-opus-5-5");
+  assert.equal(created[0].config.modeId, "bypassPermissions");
+  assert.equal(created[0].metadata?.[NS + "maxModeRank"], 4);
+  assert.equal(created[0].metadata?.[NS + "routedModeId"], "bypassPermissions");
+});
+
+test("multi-hop preflight and midflight preserve Claude acceptEdits ceiling through OpenCode build to Codex", async t => {
+  const { services, settings, invoke, turn, dir, store, agent, snapshot, created } = await fixture(t);
+  settings.tiers = [{
+    id: "tier-orchestrator", name: "Orchestrator", localOnly: false, onAllExhausted: "keep_original", fallbackTierId: null,
+    candidates: [
+      { id: "c1", provider: "claude", model: "claude-opus-5-5", modeId: "bypassPermissions", enabled: true },
+      { id: "c2", provider: "opencode", model: "aistudio/gemini-4-neon", enabled: true },
+      { id: "c3", provider: "codex", model: "gpt-6.3-astra", modeId: "full-access", enabled: true },
+    ],
+  }];
+  const providers: CatalogProvider[] = [
+    {
+      id: "claude", label: "Claude", status: "available",
+      modes: [
+        { id: "plan", label: "Plan Mode", permissionTier: "planning" },
+        { id: "default", label: "Always Ask", permissionTier: "safe" },
+        { id: "acceptEdits", label: "Accept File Edits", permissionTier: "moderate" },
+        { id: "auto", label: "Auto mode", permissionTier: "moderate" },
+        { id: "bypassPermissions", label: "Bypass", permissionTier: "dangerous", isUnattended: true },
+      ],
+      models: [{ id: "claude-opus-5-5", label: "Claude Opus 5.5", aliases: [], thinkingOptions: [] }],
+    },
+    {
+      id: "opencode", label: "OpenCode", status: "available",
+      modes: [
+        { id: "build", label: "Build", permissionTier: "moderate" },
+        { id: "plan", label: "Plan", permissionTier: "planning" },
+      ],
+      models: [{ id: "aistudio/gemini-4-neon", label: "Gemini 4 Neon", aliases: [], thinkingOptions: [] }],
+    },
+    {
+      id: "codex", label: "Codex", status: "available",
+      modes: [
+        { id: "auto", label: "Default Permissions", permissionTier: "moderate" },
+        { id: "auto-review", label: "Auto-review", permissionTier: "moderate" },
+        { id: "full-access", label: "Full Access", permissionTier: "dangerous", isUnattended: true },
+      ],
+      models: [{ id: "gpt-6.3-astra", label: "GPT-6.3 Astra", aliases: [], thinkingOptions: [] }],
+    },
+  ];
+  services.healthProber.getCatalogProviders = async () => providers;
+
+  // Hop 1 (preflight): Claude acceptEdits -> OpenCode build carries ceiling 2.
+  await store.setCooldown({
+    provider: "claude", model: "claude-opus-5-5", reason: "rate_limit", detail: "429",
+    expiresAt: new Date(Date.now() + 60_000), resetKnown: true,
+  });
+  const hop1 = await invoke("agent.create.before", {
+    request: { workspaceId: "ws", config: { provider: "claude", model: "claude-opus-5-5", modeId: "acceptEdits", cwd: dir } },
+  });
+  assert.equal(hop1?.config.provider, "opencode");
+  assert.equal(hop1?.config.modeId, "build");
+  assert.equal(hop1?.metadata?.[NS + "maxModeRank"], 2);
+  assert.equal(hop1?.metadata?.[NS + "routedModeId"], "build");
+
+  // Hop 2 (midflight): OpenCode build carrying hop 1 metadata -> Codex must stay moderate auto, never full-access.
+  agent.provider = "opencode";
+  agent.metadata = { ...(hop1?.metadata ?? {}) };
+  snapshot.provider = "opencode";
+  snapshot.model = "aistudio/gemini-4-neon";
+  snapshot.currentModeId = "build";
+  snapshot.metadata = { ...(hop1?.metadata ?? {}) };
+  await turn();
+  await eventually(() => store.hasHandledTurn(JSON.stringify([agent.id, "t1"])));
+  assert.equal(created.length, 1);
+  assert.equal(created[0].config.provider, "codex/gpt-6.3-astra");
+  assert.equal(created[0].config.modeId, "auto");
+  assert.equal(created[0].metadata?.[NS + "maxModeRank"], 2);
+  assert.equal(created[0].metadata?.[NS + "routedModeId"], "auto");
 });

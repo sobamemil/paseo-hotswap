@@ -458,3 +458,17 @@ test("settings offer refusal with English and Korean labels", async () => {
     assert.ok(t.tier.refuse);
   }
 });
+
+test("permission parity docs disclose topmost writable override cleanly", async () => {
+  const docs = await Promise.all(["README.md", "OVERVIEW.md", "OVERVIEW.ko.md"]
+    .map(name => readFile(join(process.cwd(), name), "utf8")));
+  for (const doc of docs) {
+    const match = doc.match(/^- \*\*(?:Permission parity|권한 일치 유지)\*\*:.*$/m);
+    assert.ok(match);
+    const line = match[0];
+    assert.match(line, /bypassPermissions/);
+    assert.match(line, /full-access/);
+    assert.match(line, /OpenCode `build`/);
+    assert.doesNotMatch(line, /~~|<\/?(?:del|s)>|—|;|~/u);
+  }
+});

@@ -10,7 +10,9 @@ import {
 } from "./handoff";
 export { NS } from "./handoff";
 import { computeCooldownExpiry, detectLimitFailure } from "./limit-detector";
-import { evaluateRoute, findModelCooldown, findTierForRequest, type RouteRequest } from "./router-engine";
+import {
+  evaluateRoute, findModelCooldown, findTierForRequest, sourceModeCeiling, type RouteRequest,
+} from "./router-engine";
 import type { RecoveryScheduler } from "./recovery-scheduler";
 
 const PREFLIGHT_TIMEOUT_MS = 1500;
@@ -112,13 +114,17 @@ export async function decidePreflight(
     catalog = await buildCatalog(paseo, healthProber, { cwd });
     model = config.model?.trim() || defaultModel(catalog, provider);
     if (!model) return;
+    const routeRequest: RouteRequest = {
+      provider, model, cwd, modeId: config.modeId, thinkingOptionId: config.thinkingOptionId,
+    };
     const decision = await evaluateRoute({
-      request: { provider, model, cwd, modeId: config.modeId, thinkingOptionId: config.thinkingOptionId },
+      request: routeRequest,
       settings, store, healthProber, usageReader, catalog, paseo, cwd, applyPreflightRefusal: true,
       // Leave time to handle a reader timeout before the outer deadline.
       usageDeadline: cooling() ? deadline - 100 : undefined,
     });
     return { decision, fromKey: candidateKey(provider, model),
+      modeCeiling: sourceModeCeiling(routeRequest, catalog),
       originalTier: findTierForRequest(settings.tiers, provider, model, catalog) };
   };
 
@@ -202,6 +208,7 @@ export function registerHooks(
       }
       const metadata = { ...(cached ?? request).metadata, [NS + "routedFrom"]: fromKey, [NS + "routedTo"]: toKey,
         [NS + "visited"]: [fromKey, toKey], [NS + "tierId"]: result.originalTier?.id ?? details.tierId,
+        [NS + "maxModeRank"]: result.modeCeiling, [NS + "routedModeId"]: target.modeId ?? null,
         ...(tier?.name ? { [NS + "tierName"]: tier.name } : {}),
         [NS + "reason"]: details.reason };
       background(() => store.recordEvent({ ...details, kind: "preflight_reroute", toKey }));

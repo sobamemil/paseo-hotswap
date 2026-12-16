@@ -6,7 +6,10 @@ import { CatalogProviderSchema, ModelTierSchema, type CatalogProvider, type Mode
 import { buildCatalog } from "./catalog";
 import { createHealthProber, type HealthProber } from "./health-probe";
 import { createUsageReader } from "./usage-reader";
-import { evaluateAllTiersHealth, evaluateRoute, findTierForRequest, isReadOnlyMode, resolveTargetMode, resolveTargetThinking } from "./router-engine";
+import {
+  evaluateAllTiersHealth, evaluateRoute, findTierForRequest, isReadOnlyMode,
+  readInheritedModeCeiling, resolveTargetMode, resolveTargetThinking, sourceModeCeiling,
+} from "./router-engine";
 
 const source = { provider: "one", model: "asked", modeId: "plan", thinkingOptionId: "extra_high" };
 const alternative = { provider: "two", model: "backup", modeId: "build" };
@@ -519,4 +522,431 @@ test("plan stays read-only when full-access is configured", () => {
   const providers = structuredClone(catalog);
   providers[1].modes.push({ id: "full-access", label: "Full", isUnattended: true });
   assert.equal(resolveTargetMode(source, { ...alternative, modeId: "full-access" }, providers), "reviewer");
+});
+
+test("topmost writable source mode honors explicit catalog-confirmed backup modeId without relaxing guards", async () => {
+  const providers: CatalogProvider[] = [
+    CatalogProviderSchema.parse({
+      id: "opencode", label: "OpenCode", status: "available",
+      modes: [
+        { id: "build", label: "Build", permissionTier: "moderate" },
+        { id: "plan", label: "Plan", permissionTier: "planning" },
+      ],
+      models: [{ id: "aistudio/gemini-4-neon", label: "Gemini 4 Neon" }],
+    }),
+    CatalogProviderSchema.parse({
+      id: "claude", label: "Claude", status: "available",
+      modes: [
+        { id: "plan", label: "Plan Mode", permissionTier: "planning" },
+        { id: "default", label: "Always Ask", permissionTier: "safe" },
+        { id: "acceptEdits", label: "Accept File Edits", permissionTier: "moderate" },
+        { id: "auto", label: "Auto mode", permissionTier: "moderate" },
+        { id: "bypassPermissions", label: "Bypass", permissionTier: "dangerous", isUnattended: true },
+      ],
+      models: [{ id: "claude-opus-5-5", label: "Claude Opus 5.5" }],
+    }),
+    CatalogProviderSchema.parse({
+      id: "codex", label: "Codex", status: "available",
+      modes: [
+        { id: "auto", label: "Default Permissions", permissionTier: "moderate" },
+        { id: "auto-review", label: "Auto-review", permissionTier: "moderate" },
+        { id: "full-access", label: "Full Access", permissionTier: "dangerous", isUnattended: true },
+      ],
+      models: [{ id: "gpt-6.3-astra", label: "GPT-6.3 Astra" }],
+    }),
+    CatalogProviderSchema.parse({
+      id: "antigravity", label: "Antigravity", status: "available",
+      modes: [
+        { id: "default", label: "Default", permissionTier: "safe" },
+        { id: "accept-edits", label: "Accept edits", permissionTier: "moderate" },
+        { id: "auto", label: "Auto", permissionTier: "dangerous", isUnattended: false },
+        { id: "plan", label: "Plan", permissionTier: "safe" },
+        { id: "full-access", label: "Full access", permissionTier: "dangerous", isUnattended: true },
+      ],
+      models: [{ id: "gemini-4-neon", label: "Gemini 4 Neon" }],
+    }),
+  ];
+
+  const openBuild = { provider: "opencode", model: "aistudio/gemini-4-neon", modeId: "build" };
+  const openPlan = { provider: "opencode", model: "aistudio/gemini-4-neon", modeId: "plan" };
+  const claudeBackup = { provider: "claude", model: "claude-opus-5-5" };
+  const codexBackup = { provider: "codex", model: "gpt-6.3-astra" };
+
+  // OpenCode build is OpenCode's topmost writable mode, so explicit catalog-confirmed overrides apply.
+  assert.equal(resolveTargetMode(openBuild, { ...claudeBackup, modeId: "bypassPermissions" }, providers), "bypassPermissions");
+  assert.equal(resolveTargetMode(openBuild, { ...claudeBackup, modeId: "auto" }, providers), "auto");
+  assert.equal(resolveTargetMode(openBuild, { ...codexBackup, modeId: "full-access" }, providers), "full-access");
+  assert.equal(resolveTargetMode(openBuild, { ...codexBackup, modeId: "auto" }, providers), "auto");
+  // Explicit narrowing still applies as configured.
+  assert.equal(resolveTargetMode(openBuild, { ...claudeBackup, modeId: "default" }, providers), "default");
+  assert.equal(resolveTargetMode(openBuild, { ...claudeBackup, modeId: "plan" }, providers), "plan");
+  // Implicit selection without candidate.modeId never widens above rank 2.
+  assert.equal(resolveTargetMode(openBuild, claudeBackup, providers), "acceptEdits");
+  assert.equal(resolveTargetMode(openBuild, codexBackup, providers), "auto");
+  // Unknown or nonexistent configured mode falls back to compatible rank 2.
+  assert.equal(resolveTargetMode(openBuild, { ...claudeBackup, modeId: "missing" }, providers), "acceptEdits");
+
+  // Read-only OpenCode plan never escalates even with explicit bypassPermissions or full-access.
+  assert.equal(resolveTargetMode(openPlan, { ...claudeBackup, modeId: "bypassPermissions" }, providers), "plan");
+  assert.equal(resolveTargetMode(openPlan, { ...codexBackup, modeId: "full-access" }, providers), undefined);
+
+  // Providers that DO expose a higher mode never widen restricted writable modes.
+  assert.equal(
+    resolveTargetMode({ ...claudeBackup, modeId: "acceptEdits" }, { ...codexBackup, modeId: "full-access" }, providers),
+    "auto",
+  );
+  assert.equal(
+    resolveTargetMode({ ...claudeBackup, modeId: "default" }, { ...claudeBackup, modeId: "bypassPermissions" }, providers),
+    "default",
+  );
+  assert.equal(
+    resolveTargetMode({ ...codexBackup, modeId: "auto" }, { ...claudeBackup, modeId: "bypassPermissions" }, providers),
+    "auto",
+  );
+  // Codex auto (moderate) matches an identical Codex auto backup even when auto-review is absent,
+  // while never widening into Antigravity auto (dangerous).
+  const codexNoAutoReview = CatalogProviderSchema.parse({
+    id: "codex-2", label: "Codex (Work)", status: "available", baseProvider: "codex",
+    modes: [
+      { id: "auto", label: "Default Permissions", permissionTier: "moderate" },
+      { id: "full-access", label: "Full Access", permissionTier: "dangerous", isUnattended: true },
+    ],
+    models: [{ id: "gpt-6.3-astra", label: "GPT-6.3 Astra" }],
+  });
+  assert.equal(
+    resolveTargetMode({ ...codexBackup, modeId: "auto" }, { provider: "codex-2", model: "gpt-6.3-astra" }, [...providers, codexNoAutoReview]),
+    "auto",
+  );
+  assert.equal(
+    resolveTargetMode({ ...codexBackup, modeId: "auto" }, { provider: "antigravity", model: "gemini-4-neon" }, providers),
+    "accept-edits",
+  );
+  assert.equal(
+    resolveTargetMode(
+      { provider: "antigravity", model: "gemini-4-neon", modeId: "auto" },
+      { ...claudeBackup, modeId: "bypassPermissions" },
+      providers,
+    ),
+    "auto",
+  );
+  // Missing modeId on source request never widens.
+  assert.equal(
+    resolveTargetMode({ provider: "opencode", model: "aistudio/gemini-4-neon" }, { ...claudeBackup, modeId: "bypassPermissions" }, providers),
+    "default",
+  );
+
+  // Full evaluateRoute check: OpenCode build -> Claude bypassPermissions, OpenCode plan -> Claude plan.
+  const tier = ModelTierSchema.parse({
+    id: "tier-orchestrator", name: "Orchestrator",
+    candidates: [
+      { id: "c1", provider: "opencode", model: "aistudio/gemini-4-neon" },
+      { id: "c2", provider: "claude", model: "claude-opus-5-5", modeId: "bypassPermissions" },
+    ],
+  });
+  const routed = await evaluateRoute({
+    ...context(["opencode"], [tier]),
+    request: openBuild,
+    catalog: providers,
+  });
+  assert.equal(routed.action, "reroute");
+  assert.equal(routed.target?.provider, "claude");
+  assert.equal(routed.target?.modeId, "bypassPermissions");
+
+  const readOnlyRouted = await evaluateRoute({
+    ...context(["opencode"], [tier]),
+    request: openPlan,
+    catalog: providers,
+  });
+  assert.equal(readOnlyRouted.action, "reroute");
+  assert.equal(readOnlyRouted.target?.provider, "claude");
+  assert.equal(readOnlyRouted.target?.modeId, "plan");
+});
+
+test("topmost writable exception stays closed on non-unattended, unranked, uncatalogued, and contradictory modes", () => {
+  const claude = CatalogProviderSchema.parse({
+    id: "claude", label: "Claude", status: "available",
+    modes: [
+      { id: "plan", label: "Plan", permissionTier: "planning" },
+      { id: "default", label: "Ask", permissionTier: "safe" },
+      { id: "acceptEdits", label: "Accept Edits", permissionTier: "moderate" },
+      { id: "bypassPermissions", label: "Bypass", permissionTier: "dangerous", isUnattended: true },
+    ],
+    models: [{ id: "opus", label: "Opus" }],
+  });
+  const opencode = CatalogProviderSchema.parse({
+    id: "opencode", label: "OpenCode", status: "available",
+    modes: [
+      { id: "build", label: "Build", permissionTier: "moderate" },
+      { id: "plan", label: "Plan", permissionTier: "planning" },
+    ],
+    models: [{ id: "m1", label: "M1" }],
+  });
+
+  // Explicitly non-unattended build mode on origin never unlocks unattended target.
+  const nonUnattended = structuredClone(opencode);
+  nonUnattended.modes[0].isUnattended = false;
+  assert.equal(
+    resolveTargetMode({ provider: "opencode", model: "m1", modeId: "build" }, { provider: "claude", model: "opus", modeId: "bypassPermissions" }, [nonUnattended, claude]),
+    "acceptEdits",
+  );
+
+  // Origin with an unranked extra mode cannot prove build is topmost.
+  const withMystery = structuredClone(opencode);
+  withMystery.modes.push({ id: "mystery", label: "Mystery" });
+  assert.equal(
+    resolveTargetMode({ provider: "opencode", model: "m1", modeId: "build" }, { provider: "claude", model: "opus", modeId: "bypassPermissions" }, [withMystery, claude]),
+    "acceptEdits",
+  );
+
+  // Contradictory source metadata (planning tier on build, or moderate tier on plan) stays read-only.
+  const badOrigin = structuredClone(opencode);
+  badOrigin.modes = [{ id: "build", label: "Build", permissionTier: "planning" }];
+  assert.equal(
+    resolveTargetMode({ provider: "opencode", model: "m1", modeId: "build" }, { provider: "claude", model: "opus", modeId: "bypassPermissions" }, [badOrigin, claude]),
+    "plan",
+  );
+  badOrigin.modes = [{ id: "plan", label: "Plan", permissionTier: "moderate" }];
+  assert.equal(
+    resolveTargetMode({ provider: "opencode", model: "m1", modeId: "plan" }, { provider: "claude", model: "opus", modeId: "bypassPermissions" }, [badOrigin, claude]),
+    "plan",
+  );
+
+  // Target with empty catalog modes never accepts widened explicit modeId.
+  const emptyTarget = CatalogProviderSchema.parse({ id: "claude", label: "Claude", status: "available", modes: [], models: [{ id: "opus", label: "Opus" }] });
+  assert.equal(
+    resolveTargetMode({ provider: "opencode", model: "m1", modeId: "build" }, { provider: "claude", model: "opus", modeId: "bypassPermissions" }, [opencode, emptyTarget]),
+    undefined,
+  );
+
+  // Target with unranked custom mode or contradictory planning+unattended mode is rejected.
+  const weirdTarget = CatalogProviderSchema.parse({
+    id: "weird", label: "Weird", status: "available",
+    modes: [
+      { id: "custom", label: "Custom" },
+      { id: "plan", label: "Fake Plan", permissionTier: "safe", isUnattended: true },
+      { id: "default", label: "Safe", permissionTier: "safe" },
+    ],
+    models: [{ id: "w1", label: "W1" }],
+  });
+  assert.equal(
+    resolveTargetMode({ provider: "opencode", model: "m1", modeId: "build" }, { provider: "weird", model: "w1", modeId: "custom" }, [opencode, weirdTarget]),
+    "default",
+  );
+  assert.equal(
+    resolveTargetMode({ provider: "opencode", model: "m1", modeId: "build" }, { provider: "weird", model: "w1", modeId: "plan" }, [opencode, weirdTarget]),
+    "default",
+  );
+
+  // Batch-only unattended target still rejects implicit auto-selection from OpenCode build,
+  // but honors explicit configuration.
+  const batchTarget = CatalogProviderSchema.parse({
+    id: "batcher", label: "Batcher", status: "available",
+    modes: [{ id: "batch", label: "Batch", isUnattended: true }],
+    models: [{ id: "b1", label: "B1" }],
+  });
+  assert.equal(
+    resolveTargetMode({ provider: "opencode", model: "m1", modeId: "build" }, { provider: "batcher", model: "b1" }, [opencode, batchTarget]),
+    undefined,
+  );
+  assert.equal(
+    resolveTargetMode({ provider: "opencode", model: "m1", modeId: "build" }, { provider: "batcher", model: "b1", modeId: "batch" }, [opencode, batchTarget]),
+    "batch",
+  );
+
+  // Safe default cannot widen to mislabeled Claude/Copilot mode IDs either.
+  const safeOrigin = CatalogProviderSchema.parse({
+    id: "safeprov", label: "Safe", status: "available",
+    modes: [{ id: "default", label: "Default", permissionTier: "safe" }],
+    models: [{ id: "s1", label: "S1" }],
+  });
+  for (const modeId of ["acceptEdits", "bypassPermissions", "allow-all"]) {
+    const mislabeled = CatalogProviderSchema.parse({
+      id: "target", label: "Target", status: "available",
+      modes: [{ id: modeId, label: modeId, permissionTier: "safe" }],
+      models: [{ id: "t1", label: "T1" }],
+    });
+    assert.equal(
+      resolveTargetMode({ provider: "safeprov", model: "s1", modeId: "default" }, { provider: "target", model: "t1", modeId }, [safeOrigin, mislabeled]),
+      undefined,
+      modeId,
+    );
+  }
+});
+
+test("source tier beats broad names, rank-4 isUnattended:false stays blocked, empty target skips safe sources, and multi-hop ceilings persist", async () => {
+  const claude = CatalogProviderSchema.parse({
+    id: "claude", label: "Claude", status: "available",
+    modes: [
+      { id: "plan", label: "Plan Mode", permissionTier: "planning" },
+      { id: "default", label: "Always Ask", permissionTier: "safe" },
+      { id: "acceptEdits", label: "Accept File Edits", permissionTier: "moderate" },
+      { id: "auto", label: "Auto mode", permissionTier: "moderate" },
+      { id: "bypassPermissions", label: "Bypass", permissionTier: "dangerous", isUnattended: true },
+    ],
+    models: [{ id: "claude-opus-5-5", label: "Claude Opus 5.5" }],
+  });
+  const opencode = CatalogProviderSchema.parse({
+    id: "opencode", label: "OpenCode", status: "available",
+    modes: [
+      { id: "build", label: "Build", permissionTier: "moderate" },
+      { id: "plan", label: "Plan", permissionTier: "planning" },
+    ],
+    models: [{ id: "aistudio/gemini-4-neon", label: "Gemini 4 Neon" }],
+  });
+  const codex = CatalogProviderSchema.parse({
+    id: "codex", label: "Codex", status: "available",
+    modes: [
+      { id: "auto", label: "Default Permissions", permissionTier: "moderate" },
+      { id: "auto-review", label: "Auto-review", permissionTier: "moderate" },
+      { id: "full-access", label: "Full Access", permissionTier: "dangerous", isUnattended: true },
+    ],
+    models: [{ id: "gpt-6.3-astra", label: "GPT-6.3 Astra" }],
+  });
+
+  // Finding 2: A source mode tagged permissionTier: "safe" is never promoted by a broad ID.
+  for (const safeName of ["allow-all", "full-access", "bypassPermissions", "auto", "acceptEdits"]) {
+    const misnamedSafe = CatalogProviderSchema.parse({
+      id: "quirky", label: "Quirky", status: "available",
+      modes: [{ id: safeName, label: "Safe", permissionTier: "safe" }],
+      models: [{ id: "q1", label: "Q1" }],
+    });
+    assert.equal(
+      resolveTargetMode({ provider: "quirky", model: "q1", modeId: safeName }, { provider: "codex", model: "gpt-6.3-astra" }, [misnamedSafe, codex]),
+      undefined,
+      safeName,
+    );
+    assert.equal(
+      resolveTargetMode({ provider: "quirky", model: "q1", modeId: safeName }, { provider: "claude", model: "claude-opus-5-5", modeId: "bypassPermissions" }, [misnamedSafe, claude]),
+      "default",
+      safeName,
+    );
+  }
+
+  // Finding 4: Rank-4 name with explicit isUnattended: false cannot pick rank-4 target with or without catalog.
+  const nonUnattendedWorker = CatalogProviderSchema.parse({
+    id: "guarded", label: "Guarded", status: "available",
+    modes: [{ id: "worker", label: "Guarded Worker", isUnattended: false }],
+    models: [{ id: "g1", label: "G1" }],
+  });
+  const rank3And4Target = CatalogProviderSchema.parse({
+    id: "dest", label: "Dest", status: "available",
+    modes: [
+      { id: "auto", label: "Auto", permissionTier: "dangerous" },
+      { id: "full-access", label: "Full", permissionTier: "dangerous", isUnattended: true },
+    ],
+    models: [{ id: "d1", label: "D1" }],
+  });
+  assert.equal(
+    resolveTargetMode({ provider: "guarded", model: "g1", modeId: "worker" }, { provider: "dest", model: "d1", modeId: "full-access" }, [nonUnattendedWorker, rank3And4Target]),
+    "auto",
+  );
+  assert.equal(
+    resolveTargetMode({ provider: "guarded", model: "g1", modeId: "worker" }, { provider: "empty", model: "e1", modeId: "full-access" }, [nonUnattendedWorker]),
+    undefined,
+  );
+
+  // Finding 3: Explicit safe default source must skip a target with empty catalog modes instead of launching with modeId: undefined.
+  const emptyCodex = CatalogProviderSchema.parse({
+    id: "codex", label: "Codex", status: "available",
+    modes: [], models: [{ id: "gpt-6.3-astra", label: "GPT-6.3 Astra" }],
+  });
+  const safeTier = ModelTierSchema.parse({
+    id: "safe-tier", name: "Safe",
+    candidates: [
+      { id: "c1", provider: "claude", model: "claude-opus-5-5" },
+      { id: "c2", provider: "codex", model: "gpt-6.3-astra" },
+    ],
+  });
+  const skipped = await evaluateRoute({
+    ...context(["claude"], [safeTier]),
+    request: { provider: "claude", model: "claude-opus-5-5", modeId: "default" },
+    catalog: [claude, emptyCodex],
+  });
+  assert.equal(skipped.action, "exhausted");
+  assert.equal(skipped.checked[1]?.detail, "No compatible target permission mode");
+
+  // Without a current mode, no inherited rank can justify an unconfirmed target default.
+  for (const inheritedRank of [0, 1, 2, 3, 4]) {
+    const blockedInherited = await evaluateRoute({
+      ...context(["claude"], [safeTier]),
+      request: { provider: "claude", model: "claude-opus-5-5", maxModeRank: inheritedRank },
+      catalog: [claude, emptyCodex],
+    });
+    assert.equal(blockedInherited.action, "exhausted", String(inheritedRank));
+    assert.equal(
+      blockedInherited.checked[1]?.detail,
+      inheritedRank === 0 ? "Target provider has no confirmed read-only mode" : "No compatible target permission mode",
+      String(inheritedRank),
+    );
+  }
+
+  // Finding 1: Multi-hop ceiling prevents Claude acceptEdits -> OpenCode build -> Codex full-access escalation.
+  const acceptEditsCeiling = sourceModeCeiling({ provider: "claude", model: "claude-opus-5-5", modeId: "acceptEdits" }, [claude, opencode, codex]);
+  assert.equal(acceptEditsCeiling, 2);
+  assert.equal(
+    resolveTargetMode(
+      { provider: "opencode", model: "aistudio/gemini-4-neon", modeId: "build", maxModeRank: acceptEditsCeiling },
+      { provider: "codex", model: "gpt-6.3-astra", modeId: "full-access" },
+      [claude, opencode, codex],
+    ),
+    "auto",
+  );
+  assert.equal(
+    resolveTargetMode(
+      { provider: "opencode", model: "aistudio/gemini-4-neon", modeId: "build", maxModeRank: acceptEditsCeiling },
+      { provider: "claude", model: "claude-opus-5-5", modeId: "bypassPermissions" },
+      [claude, opencode, codex],
+    ),
+    "acceptEdits",
+  );
+  // Conversely, Claude bypassPermissions -> OpenCode build preserves ceiling 4 and restores bypassPermissions.
+  const bypassCeiling = sourceModeCeiling({ provider: "claude", model: "claude-opus-5-5", modeId: "bypassPermissions" }, [claude, opencode, codex]);
+  assert.equal(bypassCeiling, 4);
+  assert.equal(
+    resolveTargetMode(
+      { provider: "opencode", model: "aistudio/gemini-4-neon", modeId: "build", maxModeRank: bypassCeiling },
+      { provider: "claude", model: "claude-opus-5-5", modeId: "bypassPermissions" },
+      [claude, opencode, codex],
+    ),
+    "bypassPermissions",
+  );
+
+  // readInheritedModeCeiling only drops a cap when both recorded and current modes are distinct,
+  // catalog-confirmed modes on the provider. Null, empty, unknown, missing-catalog, or missing-current
+  // values all fail closed and keep the inherited ceiling.
+  assert.equal(
+    readInheritedModeCeiling({ "hotswap.maxModeRank": 2, "hotswap.routedModeId": "build" }, { provider: "opencode", modeId: "build" }, [opencode]),
+    2,
+  );
+  assert.equal(
+    readInheritedModeCeiling({ "hotswap.maxModeRank": 0, "hotswap.routedModeId": "plan" }, { provider: "opencode", modeId: "build" }, [opencode]),
+    undefined,
+  );
+  for (const invalidRoutedMode of [null, "", "ghost", 999]) {
+    assert.equal(
+      readInheritedModeCeiling(
+        { "hotswap.maxModeRank": 2, "hotswap.routedModeId": invalidRoutedMode },
+        { provider: "opencode", modeId: "build" },
+        [opencode],
+      ),
+      2,
+      String(invalidRoutedMode),
+    );
+  }
+  assert.equal(
+    readInheritedModeCeiling({ "hotswap.maxModeRank": 0, "hotswap.routedModeId": "plan" }, { provider: "opencode" }, [opencode]),
+    0,
+  );
+  assert.equal(
+    readInheritedModeCeiling({ "hotswap.maxModeRank": 0, "hotswap.routedModeId": "plan" }, { provider: "opencode", modeId: "build" }, []),
+    0,
+  );
+  assert.equal(
+    readInheritedModeCeiling({ "hotswap.routedFrom": "claude::claude-opus-5-5" }, { provider: "opencode", modeId: "build" }, [opencode]),
+    2,
+  );
+  assert.equal(
+    readInheritedModeCeiling({}, { provider: "opencode", modeId: "build" }, [opencode]),
+    undefined,
+  );
 });

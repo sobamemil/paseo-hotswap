@@ -15,7 +15,9 @@ import type { CooldownStore } from "./cooldown-store";
 import type { HealthProber } from "./health-probe";
 import { computeCooldownExpiry } from "./limit-detector";
 import { createRecoveryProber, type RecoveryProber } from "./recovery-probe";
-import { evaluateRoute, findTierForRequest } from "./router-engine";
+import {
+  evaluateRoute, findTierForRequest, readInheritedModeCeiling, sourceModeCeiling, type RouteRequest,
+} from "./router-engine";
 import type { UsageReader } from "./usage-reader";
 
 export const NS = METADATA_NS;
@@ -578,8 +580,17 @@ async function performHandoff(input: HandoffInput, targetReady: () => void): Pro
     const cwd = snapshot.cwd;
     const catalog = await buildCatalog(paseo, healthProber, { cwd });
     const prober = input.recoveryProber ?? createRecoveryProber({ handoffsDir: input.handoffsDir });
+    const inheritedModeCeiling = readInheritedModeCeiling(
+      metadata, { provider, modeId: snapshot.currentModeId ?? undefined }, catalog,
+    );
+    const routeRequest: RouteRequest = {
+      provider, model, modeId: snapshot.currentModeId ?? undefined,
+      thinkingOptionId: snapshot.thinkingOptionId ?? undefined, cwd,
+      ...(inheritedModeCeiling !== undefined ? { maxModeRank: inheritedModeCeiling } : {}),
+    };
+    const nextModeCeiling = sourceModeCeiling(routeRequest, catalog);
     let decision = await evaluateRoute({
-      request: { provider, model, modeId: snapshot.currentModeId ?? undefined, thinkingOptionId: snapshot.thinkingOptionId ?? undefined, cwd },
+      request: routeRequest,
       settings, catalog, store, healthProber, usageReader, paseo, visitedKeys, cwd, forceRefresh: true,
     });
     let unavailableFallback: typeof decision | null = null;
@@ -634,7 +645,7 @@ async function performHandoff(input: HandoffInput, targetReady: () => void): Pro
         unavailableFallback = decision;
       }
       decision = await evaluateRoute({
-        request: { provider, model, modeId: snapshot.currentModeId ?? undefined, thinkingOptionId: snapshot.thinkingOptionId ?? undefined, cwd },
+        request: routeRequest,
         settings, catalog, store, healthProber, usageReader, paseo, visitedKeys, cwd, forceRefresh: true,
       });
     }
@@ -695,6 +706,7 @@ async function performHandoff(input: HandoffInput, targetReady: () => void): Pro
         [NS + "pinned"]: true, [NS + "hops"]: hops + 1, [NS + "handoffFrom"]: agentId,
         [NS + "visited"]: [...visitedKeys, toKey], [NS + "routedFrom"]: fromKey,
         [NS + "routedTo"]: toKey, [NS + "reason"]: reason,
+        [NS + "maxModeRank"]: nextModeCeiling, [NS + "routedModeId"]: target.modeId ?? null,
         ...(tier?.name ? { [NS + "tierName"]: tier.name } : {}),
         [NS + "tierId"]: typeof originalTierId === "string" ? originalTierId : sourceTier?.id ?? tier?.id ?? null,
         [NS + "relayOriginAgentId"]: relayOriginAgentId,

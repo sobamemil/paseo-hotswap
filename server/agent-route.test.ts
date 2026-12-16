@@ -272,3 +272,61 @@ for (const policy of ["refuse", "keep_original", "fallback_tier"] as const) {
     assert.equal(result.checked.at(-1)?.remainingPct, remainingPct);
   });
 }
+
+test("testRouteRpc previews explicit bypassPermissions from OpenCode build and plan from OpenCode plan", async t => {
+  const { handlers } = await rpcFixture(t, RouterSettingsSchema.parse({
+    tiers: [{
+      id: "tier-orchestrator", name: "Orchestrator",
+      candidates: [
+        { id: "c1", provider: "opencode", model: "aistudio/gemini-4-neon" },
+        { id: "c2", provider: "claude", model: "claude-opus-5-5", modeId: "bypassPermissions" },
+      ],
+    }],
+  }));
+  const paseo = mock<PaseoApi>({
+    providers: mock<PaseoApi["providers"]>({
+      snapshot: async () => ({
+        entries: [
+          {
+            provider: "opencode", status: "ready",
+            models: [{ id: "aistudio/gemini-4-neon", label: "Gemini 4 Neon" }],
+            modes: [
+              { id: "build", label: "Build", permissionTier: "moderate" },
+              { id: "plan", label: "Plan", permissionTier: "planning" },
+            ],
+          },
+          {
+            provider: "claude", status: "ready",
+            models: [{ id: "claude-opus-5-5", label: "Claude Opus 5.5" }],
+            modes: [
+              { id: "plan", label: "Plan Mode", permissionTier: "planning" },
+              { id: "acceptEdits", label: "Accept File Edits", permissionTier: "moderate" },
+              { id: "bypassPermissions", label: "Bypass", permissionTier: "dangerous", isUnattended: true },
+            ],
+          },
+        ],
+      }) as never,
+      listUsage: async () => ({ providers: [] }) as never,
+    }),
+  });
+  const setCooldown = handlers.get(setManualCooldownRpc);
+  const preview = handlers.get(testRouteRpc);
+  assert(setCooldown && preview);
+  await setCooldown(setManualCooldownRpc.input.parse({
+    provider: "opencode", model: "aistudio/gemini-4-neon", durationMinutes: 5,
+  }), { paseo });
+
+  const buildPreview = testRouteRpc.output.parse(await preview({
+    provider: "opencode", model: "aistudio/gemini-4-neon", modeId: "build",
+  }, { paseo }));
+  assert.equal(buildPreview.action, "reroute");
+  assert.equal(buildPreview.selectedProvider, "claude");
+  assert.equal(buildPreview.selectedModeId, "bypassPermissions");
+
+  const planPreview = testRouteRpc.output.parse(await preview({
+    provider: "opencode", model: "aistudio/gemini-4-neon", modeId: "plan",
+  }, { paseo }));
+  assert.equal(planPreview.action, "reroute");
+  assert.equal(planPreview.selectedProvider, "claude");
+  assert.equal(planPreview.selectedModeId, "plan");
+});
