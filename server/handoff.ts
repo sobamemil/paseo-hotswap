@@ -580,7 +580,7 @@ async function performHandoff(input: HandoffInput, targetReady: () => void): Pro
     const prober = input.recoveryProber ?? createRecoveryProber({ handoffsDir: input.handoffsDir });
     let decision = await evaluateRoute({
       request: { provider, model, modeId: snapshot.currentModeId ?? undefined, thinkingOptionId: snapshot.thinkingOptionId ?? undefined, cwd },
-      settings, catalog, store, healthProber, usageReader, paseo, visitedKeys, cwd,
+      settings, catalog, store, healthProber, usageReader, paseo, visitedKeys, cwd, forceRefresh: true,
     });
     let unavailableFallback: typeof decision | null = null;
     for (let probes = 0; probes < MAX_PRESWAP_PROBES && decision.action === "reroute" && decision.target; probes++) {
@@ -635,7 +635,7 @@ async function performHandoff(input: HandoffInput, targetReady: () => void): Pro
       }
       decision = await evaluateRoute({
         request: { provider, model, modeId: snapshot.currentModeId ?? undefined, thinkingOptionId: snapshot.thinkingOptionId ?? undefined, cwd },
-        settings, catalog, store, healthProber, usageReader, paseo, visitedKeys, cwd,
+        settings, catalog, store, healthProber, usageReader, paseo, visitedKeys, cwd, forceRefresh: true,
       });
     }
     if ((decision.action === "exhausted" || decision.action !== "reroute" || !decision.target) && unavailableFallback?.target) {

@@ -225,6 +225,13 @@ export const messages = defineTranslations({
         activity: "Activity",
         simulator: "Test",
       },
+      usage: {
+        refreshAll: "Refresh all usage",
+        refreshTier: "Refresh usage",
+        refreshing: "Checking usage…",
+        summary: "Checked {{checked}} · resumed {{recovered}} · still paused {{paused}} · unverified {{unverified}}",
+        error: "Could not refresh usage.",
+      },
       cooldown: {
         title: "Paused models",
         otherTitle: "Other paused models",
@@ -531,6 +538,13 @@ export const messages = defineTranslations({
         tiers: "모델 순서",
         activity: "전환 기록",
         simulator: "미리 테스트",
+      },
+      usage: {
+        refreshAll: "전체 사용량 새로고침",
+        refreshTier: "사용량 새로고침",
+        refreshing: "사용량 확인 중…",
+        summary: "{{checked}}개 확인 · {{recovered}}개 복구 · {{paused}}개 계속 중지 · {{unverified}}개 확인 불가",
+        error: "사용량을 새로고침하지 못했습니다.",
       },
       cooldown: {
         title: "일시 중지된 모델",

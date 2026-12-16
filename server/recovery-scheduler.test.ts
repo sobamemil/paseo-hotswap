@@ -12,7 +12,7 @@ import {
 } from "./recovery-scheduler";
 import { createUsageReader, type UsageResetObserver } from "./usage-reader";
 
-async function fixture(t: TestContext) {
+async function fixture(t: TestContext, options: { usageRecheckIntervalMilliseconds?: number } = {}) {
   const dir = await mkdtemp(join(process.cwd(), ".hotswap-recovery-"));
   const handoffsDir = join(dir, "handoffs");
   const store = createCooldownStore({ stateDir: dir });
@@ -38,11 +38,12 @@ async function fixture(t: TestContext) {
   const created: PaseoWorkspaceAgentCreateOptions[] = [];
   const notices: string[] = [];
   const counts = { usage: 0, health: 0, list: 0 };
+  const assessed = { count: 0 };
   const blocked = new Set<string>();
   const exhausted = new Set<string>();
   const controls = {
     onRead: () => {}, onList: () => {}, onRecordEvent: (_kind: string, _toKey: string | null) => {},
-    probeThrows: false, replacement: "live", usageFailure: "",
+    probeThrows: false, replacement: "live", usageFailure: "", usageUnsupported: false,
     pageTwo: false, cursorLoop: false, listFailures: 0, noticesOnly: false,
   };
   const cursors: (string | undefined)[] = [];
@@ -102,6 +103,7 @@ async function fixture(t: TestContext) {
   const scheduler = createRecoveryScheduler({
     store: schedulerStore, handoffsDir, getSettings: async () => settings,
     now: () => clock.now, bufferMilliseconds: 100,
+    usageRecheckIntervalMilliseconds: options.usageRecheckIntervalMilliseconds ?? 0,
     systemPrompts: new Map([[snapshot.id, "original system prompt"]]),
     healthProber: {
       invalidate() { counts.health++; },
@@ -115,12 +117,18 @@ async function fixture(t: TestContext) {
     },
     usageReader: {
       invalidate() { counts.usage++; },
-      assess: async (_api, provider, model, threshold) => controls.usageFailure
-        ? reader.assess(failedApi, provider, model, threshold, { timeoutMs: 2 })
-        : {
-          exhausted: exhausted.has(provider), remainingPct: exhausted.has(provider) ? 0 : 80,
-          resetsAt: null, detail: "",
-        },
+      assess: async (_api, provider, model, threshold) => {
+        assessed.count++;
+        if (controls.usageUnsupported) {
+          return { exhausted: false, remainingPct: null, resetsAt: null, detail: "Usage unknown" };
+        }
+        return controls.usageFailure
+          ? reader.assess(failedApi, provider, model, threshold, { timeoutMs: 2 })
+          : {
+            exhausted: exhausted.has(provider), remainingPct: exhausted.has(provider) ? 0 : 80,
+            resetsAt: null, detail: "",
+          };
+      },
       onExhaustedReset(observer) { observe = observer; return () => { observe = undefined; }; },
     },
     notifications: { send: async () => { throw new Error("notifications unavailable"); } },
@@ -137,7 +145,7 @@ async function fixture(t: TestContext) {
   };
   const observeUsage = () => observe?.({ provider: "alpha", model: "high", resetsAt: new Date(resetAt).toISOString() });
   const fire = async () => { clock.now = resetAt + 100; await scheduler.tick(); };
-  return { scheduler, snapshot, settings, store, created, notices, controls, counts, clock, resetAt,
+  return { scheduler, snapshot, settings, store, created, notices, controls, counts, assessed, clock, resetAt,
     handoffsDir, blocked, exhausted, cooldown, observeUsage, fire, cursors };
 }
 
@@ -1011,4 +1019,66 @@ test("failback auto-resume also forwards recent validated images", async t => {
     if (previous === undefined) delete process.env.PASEO_HOME;
     else process.env.PASEO_HOME = previous;
   }
+});
+
+async function until(predicate: () => boolean) {
+  for (let attempt = 0; attempt < 200 && !predicate(); attempt++) {
+    await new Promise(resolve => setTimeout(resolve, 10));
+  }
+}
+
+test("periodic usage recheck clears a paid-back cooldown without waiting for expiresAt and fails back", async t => {
+  const f = await fixture(t, { usageRecheckIntervalMilliseconds: 20 });
+  await f.cooldown(false);
+  assert.equal(f.store.listActive().length, 1);
+  await until(() => f.created.length > 0);
+  assert.deepEqual(f.store.listActive(), []);
+  assert.ok(f.store.listHistory().some(event => event.kind === "cooldown_cleared" && /Usage recovered/.test(event.reason)));
+  assert.equal(f.created.length, 1);
+  assert.equal(f.created[0].config.provider, "alpha/high");
+});
+
+test("periodic usage recheck keeps re-reading usage on every interval while still exhausted", async t => {
+  const f = await fixture(t, { usageRecheckIntervalMilliseconds: 20 });
+  f.exhausted.add("alpha");
+  await f.cooldown(false);
+  await until(() => f.assessed.count >= 3);
+  assert.ok(f.assessed.count >= 3, "usage is re-read repeatedly, not once");
+  assert.equal(f.store.listActive().length, 1);
+  assert.equal(f.created.length, 0);
+  // Payback arrives later: the very next interval releases the cooldown.
+  f.exhausted.delete("alpha");
+  await until(() => f.store.listActive().length === 0);
+  assert.deepEqual(f.store.listActive(), []);
+  await until(() => f.created.length > 0);
+  assert.equal(f.created[0].config.provider, "alpha/high");
+});
+
+test("periodic usage recheck never pings models whose Usage API response has no data", async t => {
+  const f = await fixture(t, { usageRecheckIntervalMilliseconds: 20 });
+  f.controls.usageUnsupported = true;
+  await f.cooldown(false);
+  await until(() => f.assessed.count >= 3);
+  assert.ok(f.assessed.count >= 3);
+  assert.equal(f.store.listActive().length, 1);
+  // A live probe would have created a probe agent.
+  assert.equal(f.created.length, 0);
+});
+
+test("periodic usage recheck does not treat a failed Usage API read as recovery", async t => {
+  const f = await fixture(t, { usageRecheckIntervalMilliseconds: 20 });
+  f.controls.usageFailure = "timeout";
+  await f.cooldown(false);
+  await until(() => f.assessed.count >= 2);
+  assert.equal(f.store.listActive().length, 1);
+  assert.equal(f.created.length, 0);
+});
+
+test("periodic usage recheck leaves overload and manual cooldowns alone", async t => {
+  const f = await fixture(t, { usageRecheckIntervalMilliseconds: 20 });
+  const { provider, model } = f.settings.tiers[0].candidates[0];
+  await f.store.setCooldown({ provider, model, reason: "provider_overload", detail: "busy",
+    expiresAt: new Date(Date.now() + 60_000) });
+  await until(() => f.assessed.count >= 3);
+  assert.equal(f.store.listActive()[0]?.reason, "provider_overload");
 });

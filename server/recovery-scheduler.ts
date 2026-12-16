@@ -15,6 +15,7 @@ import {
 } from "./handoff";
 import { computeCooldownExpiry, type LimitDetection } from "./limit-detector";
 import { createRecoveryProber, type RecoveryProber } from "./recovery-probe";
+import { refreshUsage } from "./usage-refresh";
 import {
   assessCandidateHealth, isReadOnlyMode, resolveTargetMode, resolveTargetThinking,
 } from "./router-engine";
@@ -22,6 +23,7 @@ import type { UsageResetObservation } from "./usage-reader";
 
 const DEFAULT_RESET_BUFFER_MILLISECONDS = 5_000;
 const DEFAULT_MAX_TIMER_CHUNK_MILLISECONDS = 24 * 60 * 60 * 1_000;
+const DEFAULT_USAGE_RECHECK_INTERVAL_MILLISECONDS = 4 * 60_000;
 const SYSTEM_PROMPT_CACHE_LIMIT = 200;
 const MAX_AGENT_PAGES = 25;
 const RETRY_DELAYS = [15_000, 30_000, 60_000] as const;
@@ -165,12 +167,16 @@ export interface RecoverySchedulerOptions extends RoutingServices {
   now?: () => number;
   bufferMilliseconds?: number;
   maxTimerChunkMilliseconds?: number;
+  /** How often cooled-down models are re-checked against live usage. 0 disables it. */
+  usageRecheckIntervalMilliseconds?: number;
 }
 
 export interface RecoveryScheduler {
   attachPaseo(paseo: PaseoApi): void;
   sync(): void;
   recordUsageReset(observation: UsageResetObservation): void;
+  /** A cooldown was cleared early because usage recovered. Queues a failback check. */
+  markRecovered(provider: string, model: string): void;
   clearReset(key: string): void;
   clearAllResets(): void;
   runPendingFailback(agentId: string, paseo?: PaseoApi, lastTurnOutcome?: PluginTurnOutcome): Promise<boolean>;
@@ -188,6 +194,7 @@ interface SchedulerRuntimeState {
   timer: ReturnType<typeof setTimeout> | null;
   scheduledDueMilliseconds: number | null;
   queue: Promise<void>;
+  usageRecheckTimer: ReturnType<typeof setInterval> | null;
 }
 
 function normalizeCandidateKey(key: string): string {
@@ -308,6 +315,7 @@ export function createRecoveryScheduler(options: RecoverySchedulerOptions): Reco
   const recoveryProber = options.recoveryProber ?? createRecoveryProber({ handoffsDir, now: currentNow });
   const bufferMilliseconds = options.bufferMilliseconds ?? DEFAULT_RESET_BUFFER_MILLISECONDS;
   const maxTimerChunkMilliseconds = options.maxTimerChunkMilliseconds ?? DEFAULT_MAX_TIMER_CHUNK_MILLISECONDS;
+  const usageRecheckIntervalMilliseconds = options.usageRecheckIntervalMilliseconds ?? DEFAULT_USAGE_RECHECK_INTERVAL_MILLISECONDS;
 
   const trackedResets = new Map<string, TrackedReset>();
   const pendingFailbacks = new Map<string, PendingFailbackEntry>();
@@ -322,6 +330,7 @@ export function createRecoveryScheduler(options: RecoverySchedulerOptions): Reco
     timer: null,
     scheduledDueMilliseconds: null,
     queue: Promise.resolve(),
+    usageRecheckTimer: null,
   };
 
   function isActiveResetEntry(entry: TrackedReset): boolean {
@@ -455,6 +464,53 @@ export function createRecoveryScheduler(options: RecoverySchedulerOptions): Reco
       source: "usage",
     });
     scheduleNextTimer();
+  }
+
+  function markRecovered(provider: string, model: string): void {
+    if (runtime.disposed) {
+      return;
+    }
+    const normalized = normalizeCandidateKey(candidateKey(provider, model));
+    trackedResets.delete("cooldown:" + normalized);
+    consecutiveProbeLimits.delete(normalized);
+    recoveryProber.invalidate(normalized);
+    const key = "usage:" + normalized;
+    // Due immediately, so the regular recovery pass verifies and fails back waiting chats.
+    trackedResets.set(key, {
+      key, provider, model, resetAtMilliseconds: currentNow() - bufferMilliseconds, source: "usage",
+    });
+    scheduleNextTimer();
+  }
+
+  /** Catches early resets and paybacks that never change `expiresAt`. Usage API models only. */
+  async function recheckCooldownUsage(): Promise<void> {
+    const paseo = runtime.paseo;
+    if (runtime.disposed || !paseo || store.listActive().length === 0) {
+      return;
+    }
+    const settings = await getSettings().catch(() => null);
+    if (!settings || !settings.enabled || !settings.usePaseoUsageApi) {
+      return;
+    }
+    const catalog = await buildCatalog(paseo, healthProber).catch(() => []);
+    await refreshUsage({
+      services: { store, usageReader, recoveryProber, healthProber },
+      paseo, settings, catalog,
+      probeUnsupported: false,
+      onlyCoolingDown: true,
+      onRecovered: entry => markRecovered(entry.provider, entry.model),
+    });
+  }
+
+  function startUsageRecheck(): void {
+    if (runtime.usageRecheckTimer !== null || usageRecheckIntervalMilliseconds <= 0) {
+      return;
+    }
+    const timer = setInterval(() => {
+      void enqueue(recheckCooldownUsage).catch(() => undefined);
+    }, usageRecheckIntervalMilliseconds);
+    timer.unref?.();
+    runtime.usageRecheckTimer = timer;
   }
 
   function clearReset(key: string): void {
@@ -1331,6 +1387,7 @@ export function createRecoveryScheduler(options: RecoverySchedulerOptions): Reco
       }
       const wasUnattached = runtime.paseo === null;
       runtime.paseo = paseo;
+      startUsageRecheck();
       syncCooldownResets();
       if (!runtime.initialUsageScanned) {
         runtime.initialUsageScanned = true;
@@ -1348,6 +1405,7 @@ export function createRecoveryScheduler(options: RecoverySchedulerOptions): Reco
       }
     },
     recordUsageReset,
+    markRecovered,
     clearReset,
     clearAllResets,
     runPendingFailback,
@@ -1367,6 +1425,10 @@ export function createRecoveryScheduler(options: RecoverySchedulerOptions): Reco
     dispose() {
       runtime.disposed = true;
       clearScheduledTimer();
+      if (runtime.usageRecheckTimer !== null) {
+        clearInterval(runtime.usageRecheckTimer);
+        runtime.usageRecheckTimer = null;
+      }
       unsubscribeStore();
       unsubscribeUsage?.();
       trackedResets.clear();

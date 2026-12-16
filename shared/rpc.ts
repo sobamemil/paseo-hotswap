@@ -55,6 +55,27 @@ export const clearCooldownRpc = defineRpc({
   output: z.object({ cleared: z.boolean() }),
 });
 
+export const UsageRefreshOutcomeSchema = z.enum([
+  "available", "exhausted", "recovered", "still_cooldown", "unverified", "skipped",
+]);
+
+export const refreshUsageRpc = defineRpc({
+  name: "router.refresh_usage",
+  input: z.object({ tierId: z.string().min(1).optional(), key: z.string().min(1).optional() }),
+  output: z.object({
+    checked: z.number().int().min(0),
+    recovered: z.number().int().min(0),
+    stillCoolingDown: z.number().int().min(0),
+    unverified: z.number().int().min(0),
+    results: z.array(z.object({
+      tierId: z.string(),
+      key: z.string(),
+      outcome: UsageRefreshOutcomeSchema,
+      remainingPct: z.number().nullable(),
+    })),
+  }),
+});
+
 export const clearAllCooldownsRpc = defineRpc({
   name: "router.clear_all_cooldowns",
   input: z.object({}),

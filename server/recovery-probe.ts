@@ -10,6 +10,8 @@ import { isReadOnlyMode } from "./router-engine";
 
 export const DEFAULT_PROBE_TIMEOUT_MS = 25_000;
 export const DEFAULT_PROBE_CACHE_TTL_MS = 60_000;
+/** Extra time for creating, reading and archiving the probe agent around the model wait. */
+export const PROBE_OVERHEAD_MS = 5_000;
 
 export type LiveProbeOutcome =
   | { kind: "healthy"; detail: string }
@@ -36,6 +38,7 @@ export interface RecoveryProberOptions {
   handoffsDir?: string;
   timeoutMs?: number;
   cacheTtlMs?: number;
+  overheadMs?: number;
   now?: () => number;
 }
 
@@ -78,6 +81,17 @@ function selectLowestThinking(
   return undefined;
 }
 
+function withDeadline(work: Promise<LiveProbeOutcome>, limitMs: number): Promise<LiveProbeOutcome> {
+  const timer: { id?: NodeJS.Timeout } = {};
+  const expired = new Promise<LiveProbeOutcome>(resolve => {
+    timer.id = setTimeout(
+      () => resolve({ kind: "unavailable", reason: "Live probe timed out", retryable: true }),
+      limitMs,
+    );
+  });
+  return Promise.race([work, expired]).finally(() => clearTimeout(timer.id));
+}
+
 function normalizeKey(key: string): string {
   return key.trim().toLowerCase();
 }
@@ -85,6 +99,7 @@ function normalizeKey(key: string): string {
 export function createRecoveryProber(options: RecoveryProberOptions = {}): RecoveryProber {
   const timeoutMs = options.timeoutMs ?? DEFAULT_PROBE_TIMEOUT_MS;
   const cacheTtlMs = options.cacheTtlMs ?? DEFAULT_PROBE_CACHE_TTL_MS;
+  const overheadMs = options.overheadMs ?? PROBE_OVERHEAD_MS;
   const currentNow = options.now ?? Date.now;
   const healthyUntil = new Map<string, number>();
   const inFlight = new Map<string, Promise<LiveProbeOutcome>>();
@@ -198,7 +213,8 @@ export function createRecoveryProber(options: RecoveryProberOptions = {}): Recov
       if (existing) {
         return existing;
       }
-      const work = runLiveProbe(input, key).finally(() => {
+      const hardLimitMs = (input.timeoutMs ?? timeoutMs) + overheadMs;
+      const work = withDeadline(runLiveProbe(input, key), hardLimitMs).finally(() => {
         if (inFlight.get(key) === work) {
           inFlight.delete(key);
         }

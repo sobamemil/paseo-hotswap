@@ -242,3 +242,17 @@ test("v0.2.3 can read cooldowns after recovery events and future kinds are skipp
   await next.markTurnHandled("updated");
   assert.deepEqual(legacy.parse(JSON.parse(await readFile(file, "utf8"))).cooldowns, [active]);
 });
+
+test("conditional clear and replace only touch the exact cooldown generation", async t => {
+  const { store } = await fixture(t);
+  await store.load();
+  const first = await store.setCooldown(cooldown("m"));
+  const newer = await store.setCooldown({
+    ...cooldown("m"), reason: "manual", now: new Date(now.getTime() + 1_000),
+  });
+  assert.equal(await store.clearCooldownIf(first), false);
+  assert.equal(await store.replaceCooldownIf(first, cooldown("m")), null);
+  assert.equal(store.listActive(now)[0]?.reason, "manual");
+  assert.equal(await store.clearCooldownIf(newer), true);
+  assert.deepEqual(store.listActive(now), []);
+});

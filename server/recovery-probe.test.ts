@@ -152,3 +152,17 @@ test("recovery prober detects soft stop-notice quota errors, hard errors, timeou
     assert.equal(archived, scenario === "create_throws_limit" ? 0 : 1, scenario);
   }
 });
+
+test("recovery prober enforces a hard deadline even when agent creation never returns", async t => {
+  const dir = await mkdtemp(join(process.cwd(), ".hotswap-prober-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const paseo = { agents: { create: () => new Promise(() => undefined) } } as unknown as PaseoApi;
+  const prober = createRecoveryProber({ handoffsDir: join(dir, "handoffs"), overheadMs: 30 });
+  const settings = RouterSettingsSchema.parse({});
+  const started = Date.now();
+  const outcome = await prober.probe({
+    paseo, settings, catalog: makeCatalog(), provider: "opencode", model: "aistudio2api/gemini-4-neon", timeoutMs: 30,
+  });
+  assert.equal(outcome.kind, "unavailable");
+  assert.ok(Date.now() - started < 2_000);
+});

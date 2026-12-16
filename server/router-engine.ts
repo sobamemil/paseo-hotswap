@@ -36,8 +36,8 @@ export interface RouteContext {
 }
 type Catalog = readonly CatalogProvider[];
 const lower = (value: string) => value.trim().toLowerCase();
-const providerInfo = (catalog: Catalog, id: string) => catalog.find(p => lower(p.id) === lower(id));
-function modelInfo(catalog: Catalog, provider: string, name: string) {
+export const providerInfo = (catalog: Catalog, id: string) => catalog.find(p => lower(p.id) === lower(id));
+export function modelInfo(catalog: Catalog, provider: string, name: string) {
   const models = providerInfo(catalog, provider)?.models;
   return models?.find(m => lower(m.id) === lower(name))
     ?? models?.find(m => m.aliases.some(alias => lower(alias) === lower(name)));

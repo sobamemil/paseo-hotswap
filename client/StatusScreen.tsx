@@ -7,7 +7,7 @@ import {
 } from "@getpaseo/plugin/client/ui";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import {
-  clearAllCooldownsRpc, clearCooldownRpc, getCatalogRpc, getStateRpc,
+  clearAllCooldownsRpc, clearCooldownRpc, getCatalogRpc, getStateRpc, refreshUsageRpc,
   setManualCooldownRpc, testRouteRpc,
 } from "../shared/rpc";
 import { routerSettings } from "../shared/settings";
@@ -371,6 +371,7 @@ export function RouterStatusScreen({ host, layout, theme, navigation, openSettin
   const getCatalog = useRpc(getCatalogRpc);
   const clearOne = useRpc(clearCooldownRpc);
   const clearAll = useRpc(clearAllCooldownsRpc);
+  const refreshUsageCall = useRpc(refreshUsageRpc);
   const setManual = useRpc(setManualCooldownRpc);
   const [showManual, setShowManual] = useState(false);
   const [tab, setTab] = useState<"tiers" | "activity" | "simulator">("tiers");
@@ -401,6 +402,18 @@ export function RouterStatusScreen({ host, layout, theme, navigation, openSettin
     onError: () => toast.error(t("cooldown.clearError")),
   });
 
+  const recheck = useMutation({
+    mutationFn: (scope: { tierId?: string; key?: string }) => refreshUsageCall(scope),
+    onSuccess: summary => {
+      toast.show(t("usage.summary", {
+        checked: summary.checked, recovered: summary.recovered,
+        paused: summary.stillCoolingDown, unverified: summary.unverified,
+      }), { variant: summary.recovered > 0 ? "success" : "default" });
+      reload();
+    },
+    onError: () => toast.error(t("usage.error")),
+  });
+  const recheckingTierId = recheck.isPending ? (recheck.variables?.tierId ?? "") : null;
   const pause = useMutation({
     mutationFn: (request: PauseRequest) => setManual({ ...request, reason: "manual", detail: t("reason.manual") }),
     onSuccess: () => {
@@ -416,7 +429,7 @@ export function RouterStatusScreen({ host, layout, theme, navigation, openSettin
   const tiers = settings.status === "ready" ? settings.values.tiers : [];
   const history = [...(data?.history ?? [])].sort((a, b) => Date.parse(b.at) - Date.parse(a.at)).slice(0, 20);
   const padding = layout.compact ? 12 : 20;
-  const busy = clear.isPending || pause.isPending || refresh.isPending;
+  const busy = clear.isPending || pause.isPending || refresh.isPending || recheck.isPending;
   const continuation = params.agentId;
 
   if (state.isPending && !continuation) return <Loading />;
@@ -527,6 +540,9 @@ export function RouterStatusScreen({ host, layout, theme, navigation, openSettin
           <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
             <ToolbarButton colors={colors} icon="RefreshCw" title={t("screen.refresh")} disabled={busy}
               onPress={() => refresh.mutate()} />
+            <ToolbarButton colors={colors} icon="RefreshCw"
+              title={t(recheckingTierId === "" ? "usage.refreshing" : "usage.refreshAll")} disabled={busy}
+              onPress={() => recheck.mutate({})} />
             {openSettings && (
               <ToolbarButton colors={colors} icon="Sliders" title={t("screen.settings")}
                 onPress={() => openSettings("router")} />
@@ -549,7 +565,7 @@ export function RouterStatusScreen({ host, layout, theme, navigation, openSettin
           ? { paddingHorizontal: 12, paddingVertical: 12 }
           : { paddingHorizontal: 16, paddingVertical: 12 };
         const valueSize = layout.compact ? 17 : 20;
-        const clearAllButton = cooldownCount > 0 ? (
+        const clearAllButton = cooldownCount > 0 && cooldowns.every(entry => entry.reason === "manual") ? (
           <Pressable accessibilityRole="button" accessibilityLabel={t("cooldown.all")}
             disabled={busy} onPress={() => clear.mutate(null)}
             style={({ pressed }) => ({
@@ -648,6 +664,7 @@ export function RouterStatusScreen({ host, layout, theme, navigation, openSettin
                       })}
                     </Text>
                   </View>
+                  {entry.reason === "manual" && (
                   <Pressable accessibilityRole="button" accessibilityLabel={t("cooldown.clear")}
                     disabled={busy} onPress={() => clear.mutate(entry.key)}
                     style={({ pressed }) => ({
@@ -659,6 +676,7 @@ export function RouterStatusScreen({ host, layout, theme, navigation, openSettin
                     })}>
                     <Text style={{ fontSize: 12, fontWeight: "600", color: colors.foreground }}>{t("cooldown.clear")}</Text>
                   </Pressable>
+                  )}
                 </View>
               </View>
             );
@@ -801,6 +819,7 @@ export function RouterStatusScreen({ host, layout, theme, navigation, openSettin
                       </View>
                     ) : null}
                   </View>
+                  <View style={{ flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: 8 }}>
                   <View style={{
                     borderRadius: 999, paddingHorizontal: 10, paddingVertical: 4,
                     backgroundColor: colors.surface2, flexDirection: "row", alignItems: "center", gap: 6,
@@ -812,6 +831,20 @@ export function RouterStatusScreen({ host, layout, theme, navigation, openSettin
                     }}>
                       {routeText}
                     </Text>
+                  </View>
+                  <Pressable accessibilityRole="button" accessibilityLabel={t("usage.refreshTier")}
+                    disabled={busy} onPress={() => recheck.mutate({ tierId: tier.id })}
+                    style={({ pressed }) => ({
+                      minHeight: layout.compact ? 34 : 28, paddingHorizontal: 10, borderRadius: 8, borderWidth: 1,
+                      borderColor: colors.border, backgroundColor: colors.surface2,
+                      flexDirection: "row", alignItems: "center", gap: 5,
+                      opacity: busy ? 0.4 : pressed ? 0.7 : 1,
+                    })}>
+                    <Icon name="RefreshCw" size={12} color={colors.foreground} />
+                    <Text style={{ fontSize: 12, fontWeight: "600", color: colors.foreground }}>
+                      {t(recheckingTierId === tier.id ? "usage.refreshing" : "usage.refreshTier")}
+                    </Text>
+                  </Pressable>
                   </View>
                 </Pressable>
 
@@ -989,7 +1022,7 @@ export function RouterStatusScreen({ host, layout, theme, navigation, openSettin
                           </Text>
                         )}
 
-                        {cooling && (
+                        {cooling?.reason === "manual" && (
                           <Pressable accessibilityRole="button" accessibilityLabel={t("cooldown.clear")}
                             disabled={busy || !data} onPress={() => clear.mutate(cooling.key)}
                             style={({ pressed }) => ({

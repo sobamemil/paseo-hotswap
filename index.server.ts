@@ -1,7 +1,7 @@
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import {
   changesSubscription, clearAllCooldownsRpc, clearCooldownRpc, getAgentRouteRpc, getCatalogRpc, getStateRpc,
-  setManualCooldownRpc, suggestTiersRpc, testRouteRpc,
+  refreshUsageRpc, setManualCooldownRpc, suggestTiersRpc, testRouteRpc,
 } from "./shared/rpc";
 import { routerSettings } from "./shared/settings";
 import { candidateKey } from "./shared/types";
@@ -15,6 +15,7 @@ import { createRecoveryProber } from "./server/recovery-probe";
 import { createRecoveryScheduler } from "./server/recovery-scheduler";
 import { evaluateAllTiersHealth, type RouteDecision } from "./server/router-engine";
 import { suggestStarterTiers } from "./server/tier-suggester";
+import { refreshUsage } from "./server/usage-refresh";
 import { createUsageReader } from "./server/usage-reader";
 
 export default function contribute(server: PluginServerContext) {
@@ -77,6 +78,18 @@ export default function contribute(server: PluginServerContext) {
       tierHealth, enabled: settings.enabled, revision: store.getRevision(),
       cooldowns: store.listActive(), history: store.listHistory(), generatedAt: new Date().toISOString(),
     };
+  });
+  server.handle(refreshUsageRpc, async ({ tierId, key }, { paseo }) => {
+    warm(paseo);
+    recovery.attachPaseo(paseo);
+    await loaded;
+    const settings = await getSettings();
+    healthProber.invalidate();
+    const catalog = await buildCatalog(paseo, healthProber, { forceRefresh: true });
+    return refreshUsage({
+      services, paseo, settings, catalog, tierId, key, probeUnsupported: true,
+      onRecovered: entry => recovery.markRecovered(entry.provider, entry.model),
+    });
   });
   server.handle(clearCooldownRpc, async ({ key }) => {
     await loaded;

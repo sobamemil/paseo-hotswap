@@ -11,7 +11,7 @@ import {
   type CooldownEntry, type LimitReason, type RoutingEvent,
 } from "../shared/types";
 
-interface CooldownInput {
+export interface CooldownInput {
   provider: string;
   model: string;
   reason: LimitReason;
@@ -39,6 +39,10 @@ export interface CooldownStore {
   listHistory(): RoutingEvent[];
   setCooldown(input: CooldownInput): Promise<CooldownEntry>;
   clearCooldown(key: string): Promise<boolean>;
+  /** Clears only the exact cooldown generation that was read. A newer cooldown for the key is kept. */
+  clearCooldownIf(expected: CooldownEntry): Promise<boolean>;
+  /** Replaces only the exact cooldown generation that was read. Resolves null when it changed. */
+  replaceCooldownIf(expected: CooldownEntry, input: CooldownInput): Promise<CooldownEntry | null>;
   clearAllCooldowns(): Promise<number>;
   recordEvent(event: Omit<RoutingEvent, "id" | "at"> & { at?: string }): Promise<RoutingEvent>;
   hasHandledTurn(key: string): boolean;
@@ -56,6 +60,24 @@ export interface CooldownStore {
 }
 
 const normalizeKey = (key: string) => key.trim().toLowerCase();
+
+function sameCooldownGeneration(a: CooldownEntry, b: CooldownEntry): boolean {
+  return normalizeKey(a.key) === normalizeKey(b.key) && a.createdAt === b.createdAt
+    && a.expiresAt === b.expiresAt && a.reason === b.reason;
+}
+
+function cooldownRow({ provider, model, reason, detail, expiresAt, now = new Date(), resetKnown = false }: CooldownInput) {
+  return CooldownEntrySchema.parse({
+    key: normalizeKey(candidateKey(provider, model)),
+    provider,
+    model,
+    reason,
+    detail,
+    createdAt: now.toISOString(),
+    expiresAt: expiresAt.toISOString(),
+    resetKnown: Boolean(resetKnown),
+  });
+}
 
 const legacyKinds = new Set<string>(LegacyRoutingEventKindSchema.options);
 
@@ -172,21 +194,20 @@ export function createCooldownStore(options: { stateDir?: string } = {}): Cooldo
     listActive: (now = new Date()) =>
       state.cooldowns.filter(c => Date.parse(c.expiresAt) > now.getTime()).map(c => ({ ...c })),
     listHistory: () => state.history.map(e => ({ ...e })),
-    setCooldown: ({ provider, model, reason, detail, expiresAt, now = new Date(), resetKnown = false }) => change(draft => {
-      const key = normalizeKey(candidateKey(provider, model));
-      const row = CooldownEntrySchema.parse({
-        key,
-        provider,
-        model,
-        reason,
-        detail,
-        createdAt: now.toISOString(),
-        expiresAt: expiresAt.toISOString(),
-        resetKnown: Boolean(resetKnown),
-      });
-      draft.cooldowns = [row, ...draft.cooldowns.filter(c => normalizeKey(c.key) !== key)];
+    setCooldown: input => change(draft => {
+      const row = cooldownRow(input);
+      draft.cooldowns = [row, ...draft.cooldowns.filter(c => normalizeKey(c.key) !== row.key)];
       return row;
     }),
+    replaceCooldownIf: (expected, input) => change(draft => {
+      if (!draft.cooldowns.some(c => sameCooldownGeneration(c, expected))) {
+        return null;
+      }
+      const row = cooldownRow(input);
+      draft.cooldowns = [row, ...draft.cooldowns.filter(c => normalizeKey(c.key) !== row.key)];
+      return row;
+    }, result => result !== null),
+    clearCooldownIf: async expected => (await remove(row => sameCooldownGeneration(row, expected))) > 0,
     clearCooldown: async key => (await remove(row => normalizeKey(row.key) === normalizeKey(key))) > 0,
     clearAllCooldowns: () => remove(() => true),
     pruneExpired: (now = new Date()) => remove(row => !(Date.parse(row.expiresAt) > now.getTime())),

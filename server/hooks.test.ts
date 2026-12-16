@@ -1915,3 +1915,20 @@ test("preflight warms once after a disabled first call and concurrent re-enable"
   assert.equal(usage.mock.callCount(), 1);
   assert.equal(catalog.mock.callCount(), 1);
 });
+
+test("midflight handoff forces a fresh Usage API read before choosing the swap target", async t => {
+  const { services, store, agent, turn, paseo, created } = await fixture(t);
+  paseo.agents.list = (async () => ({
+    requestId: "r1", entries: [], pageInfo: { hasMore: false, nextCursor: null },
+  })) as unknown as PaseoApi["agents"]["list"];
+  const forced: Array<boolean | undefined> = [];
+  services.usageReader.assess = async (_api, _provider, _model, _min, options) => {
+    forced.push(options?.forceRefresh);
+    return { exhausted: false, remainingPct: 80, resetsAt: null, detail: "" };
+  };
+  await turn();
+  await eventually(() => store.hasHandledTurn(JSON.stringify([agent.id, "t1"])));
+  assert.equal(created.length, 1);
+  // The first read is the preflight warm-up. The swap decision itself must bypass the cache.
+  assert.equal(forced.at(-1), true);
+});
