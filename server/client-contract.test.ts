@@ -472,3 +472,18 @@ test("permission parity docs disclose topmost writable override cleanly", async 
     assert.doesNotMatch(line, /~~|<\/?(?:del|s)>|—|;|~/u);
   }
 });
+
+test("settings auto-save removes manual save banner and surfaces real save errors", async () => {
+  const source = (await screen("SettingsScreen")).getText();
+  assert.doesNotMatch(source, /t\("settings\.dirty"\)/);
+  assert.doesNotMatch(source, /t\("settings\.discard"\)/);
+  assert.match(source, /settings\.saveError \|\| t\("settings\.saveError"\)/);
+  assert.match(source, /settings\.saveErrorDetail/);
+  assert.match(source, /formatZodIssues/);
+  const { messages } = await import("../client/i18n.js");
+  for (const lang of ["en", "ko"] as const) {
+    const s = (messages.resources[lang] as typeof messages.resources.en).settings;
+    assert.ok(s.retry.trim());
+    assert.ok(s.saveErrorDetail.includes("{{detail}}"));
+  }
+});

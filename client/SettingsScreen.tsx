@@ -1,4 +1,4 @@
-import { useState, type ReactNode } from "react";
+import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import { Pressable, Text, View } from "react-native";
 import { useRpc, useSettings, useTranslation, type PluginSurfaceProps, type PluginOpenScreenInput } from "@getpaseo/plugin/client";
 import {
@@ -200,13 +200,19 @@ function appendSuggestions(tiers: ModelTier[], suggestions: ModelTier[]) {
   });
 }
 
+function formatZodIssues(issues: readonly { path: readonly PropertyKey[]; message: string }[]) {
+  return issues.slice(0, 2).map(issue => {
+    const path = issue.path.map(String).join(".");
+    return path ? `${path}: ${issue.message}` : issue.message;
+  }).join(" | ");
+}
+
 type SettingsProps = PluginSurfaceProps & { openScreen(input: PluginOpenScreenInput): void };
-type Draft = { values: RouterSettings; revision: string };
 type Dialog =
   | { kind: "tier" | "reset" }
   | { kind: "preset"; preset: SuggestionPreset }
   | { kind: "candidate" | "delete"; tier: string; candidate?: string };
-type DetectRequest = { snapshot: Draft; preset: SuggestionPreset; mode: "replace" | "append" };
+type DetectRequest = { values: RouterSettings; preset: SuggestionPreset; mode: "replace" | "append" };
 
 export function RouterSettingsScreen({ host, layout, theme, openScreen }: SettingsProps) {
   const { t } = useTranslation(messages);
@@ -216,55 +222,168 @@ export function RouterSettingsScreen({ host, layout, theme, openScreen }: Settin
   const { state } = useRouterState(host.id);
   const catalog = useCatalog(host.id);
   const toast = useToast();
-  const [draft, setDraft] = useState<Draft | null>(null);
+  const [localValues, setLocalValues] = useState<RouterSettings | null>(null);
+  const [validationError, setValidationError] = useState<string | null>(null);
+  const [saveFailed, setSaveFailed] = useState(false);
+  const [savingLocal, setSavingLocal] = useState(false);
+  const [queueTick, setQueueTick] = useState(0);
   const [dialog, setDialog] = useState<Dialog | null>(null);
   const [formVersion, setFormVersion] = useState(0);
   const [showAdvanced, setShowAdvanced] = useState(false);
   const [collapsed, setCollapsed] = useState<Record<string, boolean>>({});
   const [groupOptionsOpen, setGroupOptionsOpen] = useState<Record<string, boolean>>({});
+  const pendingRef = useRef<RouterSettings | null>(null);
+  const inFlightRef = useRef(false);
+  const waitingForRevisionRef = useRef<string | null>(null);
+  const debounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const settingsRef = useRef(settings);
+  settingsRef.current = settings;
   const { colors } = theme;
   const padding = layout.compact ? 12 : 20;
   const stack = layout.compact ? "column" : "row";
   const muted = { color: colors.foregroundMuted, fontSize: 13 };
   const close = () => setDialog(null);
-  const discardDraft = () => {
-    setDraft(null);
+
+  useEffect(() => () => {
+    if (debounceRef.current) clearTimeout(debounceRef.current);
+  }, []);
+
+  const scheduleSave = useCallback((nextValues: RouterSettings, debounceMs = 0) => {
+    if (debounceRef.current) {
+      clearTimeout(debounceRef.current);
+      debounceRef.current = null;
+    }
+    setLocalValues(nextValues);
+    const tierError = validateTiers(nextValues.tiers, t);
+    if (tierError) {
+      pendingRef.current = null;
+      setValidationError(tierError);
+      setSaveFailed(false);
+      return;
+    }
+    const parsed = RouterSettingsSchema.safeParse(nextValues);
+    if (!parsed.success) {
+      const detail = formatZodIssues(parsed.error.issues);
+      pendingRef.current = null;
+      setValidationError(detail);
+      setSaveFailed(false);
+      toast.error(t("settings.saveErrorDetail", { detail }));
+      return;
+    }
+    setValidationError(null);
+    setSaveFailed(false);
+    if (!inFlightRef.current) {
+      waitingForRevisionRef.current = null;
+    }
+    if (debounceMs > 0) {
+      debounceRef.current = setTimeout(() => {
+        debounceRef.current = null;
+        if (!inFlightRef.current) {
+          waitingForRevisionRef.current = null;
+        }
+        pendingRef.current = parsed.data;
+        setQueueTick(n => n + 1);
+      }, debounceMs);
+      return;
+    }
+    pendingRef.current = parsed.data;
+    setQueueTick(n => n + 1);
+  }, [t, toast]);
+
+  const readyRevision = settings.status === "ready" ? settings.revision : null;
+  useEffect(() => {
+    if (!readyRevision || inFlightRef.current || !pendingRef.current) return;
+    if (waitingForRevisionRef.current && waitingForRevisionRef.current === readyRevision) return;
+    waitingForRevisionRef.current = null;
+    const target = pendingRef.current;
+    pendingRef.current = null;
+    inFlightRef.current = true;
+    setSavingLocal(true);
+    void settingsRef.current.save(target, readyRevision)
+      .then(ok => {
+        inFlightRef.current = false;
+        setSavingLocal(false);
+        if (!ok) {
+          setSaveFailed(true);
+          const detail = settingsRef.current.saveError;
+          toast.error(detail ? t("settings.saveErrorDetail", { detail }) : t("settings.saveError"));
+          return;
+        }
+        setSaveFailed(false);
+        if (!pendingRef.current && !debounceRef.current) {
+          setLocalValues(null);
+        }
+        void cache.invalidateQueries({ queryKey: routerKey(host.id) });
+        if (pendingRef.current) {
+          waitingForRevisionRef.current = readyRevision;
+          setQueueTick(n => n + 1);
+        }
+      })
+      .catch(err => {
+        inFlightRef.current = false;
+        setSavingLocal(false);
+        const detail = err instanceof Error && err.message ? err.message : settingsRef.current.saveError;
+        setValidationError(detail || null);
+        setSaveFailed(true);
+        toast.error(detail ? t("settings.saveErrorDetail", { detail }) : t("settings.saveError"));
+      });
+  }, [readyRevision, queueTick, cache, host.id, t, toast]);
+
+  const reloadLatest = () => {
+    if (debounceRef.current) {
+      clearTimeout(debounceRef.current);
+      debounceRef.current = null;
+    }
+    pendingRef.current = null;
+    waitingForRevisionRef.current = null;
+    setLocalValues(null);
+    setValidationError(null);
+    setSaveFailed(false);
     setFormVersion(current => current + 1);
     close();
+    void settings.reload();
   };
-  const save = useMutation({
-    mutationFn: async (action: "save" | "reset") => {
-      if (action === "reset") return settings.reset();
-      if (settings.status !== "ready" || !draft || draft.revision !== settings.revision) return false;
-      const nextValues = RouterSettingsSchema.parse(draft.values);
-      return settings.save(nextValues, settings.revision);
-    },
-    onSuccess: (ok, action) => {
+
+  const reset = useMutation({
+    mutationFn: async () => settingsRef.current.reset(),
+    onSuccess: ok => {
       if (!ok) {
-        toast.error(t("settings.saveError"));
+        const detail = settingsRef.current.saveError;
+        toast.error(detail ? t("settings.saveErrorDetail", { detail }) : t("settings.saveError"));
         return;
       }
-      discardDraft();
-      toast.show(t(action === "save" ? "settings.saved" : "settings.resetDone"), { variant: "success" });
+      if (debounceRef.current) {
+        clearTimeout(debounceRef.current);
+        debounceRef.current = null;
+      }
+      pendingRef.current = null;
+      waitingForRevisionRef.current = null;
+      setLocalValues(null);
+      setValidationError(null);
+      setSaveFailed(false);
+      setFormVersion(current => current + 1);
+      close();
+      toast.show(t("settings.resetDone"), { variant: "success" });
       void cache.invalidateQueries({ queryKey: routerKey(host.id) });
     },
-    onError: () => toast.error(t("settings.saveError")),
-  });
-  const detect = useMutation({
-    mutationFn: async ({ snapshot, preset, mode }: DetectRequest) => {
-      const { tiers, detectedModels } = await suggestTiers({ refresh: true, preset });
-      return { snapshot, mode, tiers, detectedModels };
+    onError: err => {
+      const detail = err instanceof Error && err.message ? err.message : settingsRef.current.saveError;
+      toast.error(detail ? t("settings.saveErrorDetail", { detail }) : t("settings.saveError"));
     },
-    onSuccess: ({ snapshot, mode, tiers, detectedModels }) => {
+  });
+
+  const detect = useMutation({
+    mutationFn: async ({ values: currentValues, preset, mode }: DetectRequest) => {
+      const { tiers, detectedModels } = await suggestTiers({ refresh: true, preset });
+      return { currentValues, mode, tiers, detectedModels };
+    },
+    onSuccess: ({ currentValues, mode, tiers, detectedModels }) => {
       if (mode === "replace") {
         if (!tiers.length) {
           toast.show(t("tier.none"), { variant: "info" });
           return;
         }
-        setDraft({
-          revision: snapshot.revision,
-          values: { ...snapshot.values, tiers },
-        });
+        scheduleSave({ ...currentValues, tiers });
         setCollapsed({});
         setGroupOptionsOpen({});
         setFormVersion(current => current + 1);
@@ -272,27 +391,26 @@ export function RouterSettingsScreen({ host, layout, theme, openScreen }: Settin
         void cache.invalidateQueries({ queryKey: [...routerKey(host.id), "catalog"] });
         return;
       }
-      const additions = appendSuggestions(snapshot.values.tiers, tiers);
+      const additions = appendSuggestions(currentValues.tiers, tiers);
       if (!additions.length) {
         toast.show(t("tier.none"), { variant: "info" });
         return;
       }
-      setDraft({
-        revision: snapshot.revision,
-        values: { ...snapshot.values, tiers: [...snapshot.values.tiers, ...additions] },
-      });
+      scheduleSave({ ...currentValues, tiers: [...currentValues.tiers, ...additions] });
       toast.show(t("tier.found", { models: detectedModels, tiers: additions.length }), { variant: "success" });
       void cache.invalidateQueries({ queryKey: [...routerKey(host.id), "catalog"] });
     },
     onError: () => toast.error(t("tier.fail")),
   });
-  const busy = save.isPending || settings.saving || detect.isPending;
+
+  const busy = reset.isPending || detect.isPending;
+  const isSaving = savingLocal || settings.saving;
   const resetModal = dialog?.kind === "reset" && (
     <Modal title={t("settings.reset")} open onOpenChange={open => { if (!open && !busy) close(); }}>
       <Modal.Content>
         <Text style={{ color: colors.foreground }}>{t("settings.resetConfirm")}</Text>
         <ActionButton colors={colors} title={t("settings.reset")} tone="danger" icon="RotateCcw"
-          disabled={busy} onPress={() => save.mutate("reset")} />
+          disabled={busy} onPress={() => reset.mutate()} />
         <ActionButton colors={colors} title={t("common.cancel")} icon="X" disabled={busy} onPress={close} />
       </Modal.Content>
     </Modal>
@@ -302,6 +420,7 @@ export function RouterSettingsScreen({ host, layout, theme, openScreen }: Settin
     <View style={{ padding, gap: 10 }}>
       <Text style={{ color: colors.statusDanger }}>
         {t(settings.status === "invalid" ? "settings.invalid" : "settings.failed")}
+        {settings.error ? ` (${settings.error})` : ""}
       </Text>
       <ActionButton title={t("settings.reload")} colors={colors} icon="RefreshCw" disabled={busy}
         onPress={() => { void settings.reload(); }} />
@@ -311,45 +430,42 @@ export function RouterSettingsScreen({ host, layout, theme, openScreen }: Settin
     </View>
   );
 
-  const values = draft?.values ?? settings.values;
-  const conflict = !!draft && settings.revision !== draft.revision;
-  const update = (patch: Partial<RouterSettings>) => {
-    setDraft(current => ({
-      revision: current?.revision ?? settings.revision,
-      values: { ...(current?.values ?? settings.values), ...patch },
-    }));
+  const values = localValues ?? settings.values;
+  const update = (patch: Partial<RouterSettings>, debounceMs = 0) => {
+    scheduleSave({ ...values, ...patch }, debounceMs);
   };
-  const changeTier = (id: string, patch: Partial<ModelTier>) =>
-    update({ tiers: values.tiers.map(tier => tier.id === id ? { ...tier, ...patch } : tier) });
+  const changeTier = (id: string, patch: Partial<ModelTier>, debounceMs = 0) =>
+    update({ tiers: values.tiers.map(tier => tier.id === id ? { ...tier, ...patch } : tier) }, debounceMs);
   const removeTier = (id: string) => update({
     tiers: values.tiers.filter(tier => tier.id !== id).map(tier => tier.fallbackTierId !== id ? tier :
       { ...tier, onAllExhausted: "keep_original", fallbackTierId: null }),
   });
   const activeTier = dialog && "tier" in dialog ? values.tiers.find(tier => tier.id === dialog.tier) : undefined;
   const current = dialog?.kind === "candidate" ? activeTier?.candidates.find(c => c.id === dialog.candidate) : undefined;
-  const error = conflict ? t("settings.conflict") : validateTiers(values.tiers, t);
+  const bannerError = validationError || (saveFailed ? (settings.saveError || t("settings.saveError")) : null);
   const providers = catalog.data?.providers ?? [];
-  const actions = draft && (
+  const errorBanner = bannerError && (
     <View style={{
-      gap: 10, borderColor: colors.accent, borderWidth: 1, borderRadius: 12,
+      gap: 10, borderColor: colors.statusDanger, borderWidth: 1, borderRadius: 12,
       padding: 14, backgroundColor: colors.surface1,
     }}>
-      <Text style={{ fontWeight: "600", color: colors.foreground }}>{t("settings.dirty")}</Text>
-      {!!(error || settings.saveError) && <Text style={{ color: colors.statusDanger, fontSize: 13 }}>
-        {error || t("settings.saveError")}
-      </Text>}
+      <Text style={{ color: colors.statusDanger, fontSize: 13, fontWeight: "500" }}>
+        {bannerError}
+      </Text>
       <View style={{ flexDirection: stack, gap: 8 }}>
-        <ActionButton title={t(save.isPending ? "settings.saving" : "settings.save")} icon="Check" tone="primary"
-          colors={colors} disabled={busy || !!error} onPress={() => save.mutate("save")} />
-        <ActionButton title={t("settings.discard")} icon="Undo2" colors={colors} disabled={busy} onPress={discardDraft} />
+        {saveFailed && !validationError && (
+          <ActionButton title={t("settings.retry")} icon="RefreshCw" tone="primary"
+            colors={colors} disabled={busy || isSaving} onPress={() => scheduleSave(values, 0)} />
+        )}
+        <ActionButton title={t("settings.reload")} icon="Undo2" colors={colors}
+          disabled={busy || isSaving} onPress={reloadLatest} />
       </View>
     </View>
   );
   const addTier = () => setDialog({ kind: "tier" });
   const onPresetPress = (preset: SuggestionPreset) => {
-    const snapshot = { revision: draft?.revision ?? settings.revision, values };
     if (values.tiers.length === 0) {
-      detect.mutate({ snapshot, preset, mode: "replace" });
+      detect.mutate({ values, preset, mode: "replace" });
       return;
     }
     setDialog({ kind: "preset", preset });
@@ -369,7 +485,7 @@ export function RouterSettingsScreen({ host, layout, theme, openScreen }: Settin
   return (
     <ScrollView style={{ flex: 1, backgroundColor: colors.surface0 }} keyboardShouldPersistTaps="handled"
       contentContainerStyle={{ gap: 18, padding, maxWidth: 960, width: "100%", alignSelf: "center" }}>
-      {actions}
+      {errorBanner}
 
       {/* Master Switch Card */}
       <SettingsCard>
@@ -378,10 +494,15 @@ export function RouterSettingsScreen({ host, layout, theme, openScreen }: Settin
         <View style={{
           paddingHorizontal: 14, paddingVertical: 10,
           borderTopWidth: 1, borderTopColor: colors.border,
-          flexDirection: "row", flexWrap: "wrap", justifyContent: "space-between", gap: 6,
+          flexDirection: "row", flexWrap: "wrap", alignItems: "center", justifyContent: "space-between", gap: 6,
         }}>
-          <SettingsPillButton colors={colors} title={t("pill.openDashboard")} icon="Activity" tone="accent"
-            onPress={() => openScreen({ screenId: "status" })} />
+          <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+            <SettingsPillButton colors={colors} title={t("pill.openDashboard")} icon="Activity" tone="accent"
+              onPress={() => openScreen({ screenId: "status" })} />
+            {isSaving && (
+              <Text style={{ fontSize: 12, color: colors.foregroundMuted }}>{t("settings.saving")}</Text>
+            )}
+          </View>
           <SettingsPillButton colors={colors} title={t("settings.reset")} icon="RotateCcw" disabled={busy}
             onPress={() => setDialog({ kind: "reset" })} />
         </View>
@@ -398,9 +519,9 @@ export function RouterSettingsScreen({ host, layout, theme, openScreen }: Settin
           <Text style={{ fontSize: 12, color: colors.foregroundMuted }}>{t("tier.presetSummary")}</Text>
           <View style={{ flexDirection: stack, gap: 8, flexWrap: "wrap", marginTop: 2 }}>
             <ActionButton colors={colors} icon="Sparkles" title={t("tier.presetTier")} tone="primary"
-              disabled={busy || conflict} onPress={() => onPresetPress("tier")} />
+              disabled={busy} onPress={() => onPresetPress("tier")} />
             <ActionButton colors={colors} icon="Layers" title={t("tier.presetRole")}
-              disabled={busy || conflict} onPress={() => onPresetPress("role")} />
+              disabled={busy} onPress={() => onPresetPress("role")} />
             <ActionButton colors={colors} icon="Plus" title={t("tier.blank")} disabled={busy} onPress={addTier} />
           </View>
         </View>
@@ -415,9 +536,9 @@ export function RouterSettingsScreen({ host, layout, theme, openScreen }: Settin
               <SettingsPillButton colors={colors} title={t("tier.blank")} icon="Plus" tone="primary"
                 disabled={busy} onPress={addTier} />
               <SettingsPillButton colors={colors} title={t("tier.autoTier")} icon="Sparkles" tone="secondary"
-                disabled={busy || conflict} onPress={() => onPresetPress("tier")} />
+                disabled={busy} onPress={() => onPresetPress("tier")} />
               <SettingsPillButton colors={colors} title={t("tier.autoRole")} icon="Layers" tone="secondary"
-                disabled={busy || conflict} onPress={() => onPresetPress("role")} />
+                disabled={busy} onPress={() => onPresetPress("role")} />
               {values.tiers.length > 1 && (
                 <View style={{ marginLeft: "auto" }}>
                   <SettingsPillButton colors={colors}
@@ -514,9 +635,9 @@ export function RouterSettingsScreen({ host, layout, theme, openScreen }: Settin
                     {showOptions && (
                       <>
                         <SettingsInput label={t("tier.name")} initialValue={tier.name} disabled={busy}
-                          onChangeText={name => changeTier(tier.id, { name })} />
+                          onChangeText={name => changeTier(tier.id, { name }, 400)} />
                         <SettingsInput label={t("tier.description")} initialValue={tier.description} disabled={busy}
-                          onChangeText={description => changeTier(tier.id, { description })} />
+                          onChangeText={description => changeTier(tier.id, { description }, 400)} />
                         <OptionSwitchRow colors={colors} label={t("tier.localOnly")} help={t("tier.localHint")}
                           value={tier.localOnly} disabled={busy}
                           onValueChange={localOnly => changeTier(tier.id, { localOnly })} />
@@ -625,7 +746,7 @@ export function RouterSettingsScreen({ host, layout, theme, openScreen }: Settin
         </View>
       </View>
 
-      {actions}
+      {errorBanner}
       {resetModal}
       {dialog?.kind === "preset" && (
         <Modal open title={t(dialog.preset === "role" ? "tier.presetRole" : "tier.presetTier")}
@@ -638,20 +759,14 @@ export function RouterSettingsScreen({ host, layout, theme, openScreen }: Settin
                 onPress={() => {
                   const preset = dialog.preset;
                   close();
-                  detect.mutate({
-                    snapshot: { revision: draft?.revision ?? settings.revision, values },
-                    preset, mode: "replace",
-                  });
+                  detect.mutate({ values, preset, mode: "replace" });
                 }} />
               <ActionButton colors={colors} icon="Plus" title={t("tier.addMissingOnly")}
                 disabled={busy}
                 onPress={() => {
                   const preset = dialog.preset;
                   close();
-                  detect.mutate({
-                    snapshot: { revision: draft?.revision ?? settings.revision, values },
-                    preset, mode: "append",
-                  });
+                  detect.mutate({ values, preset, mode: "append" });
                 }} />
               <ActionButton colors={colors} icon="X" title={t("common.cancel")} disabled={busy} onPress={close} />
             </View>
