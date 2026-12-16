@@ -480,10 +480,38 @@ test("settings auto-save removes manual save banner and surfaces real save error
   assert.match(source, /settings\.saveError \|\| t\("settings\.saveError"\)/);
   assert.match(source, /settings\.saveErrorDetail/);
   assert.match(source, /formatZodIssues/);
+  assert.match(source, /stripUndefinedForJson/);
   const { messages } = await import("../client/i18n.js");
   for (const lang of ["en", "ko"] as const) {
     const s = (messages.resources[lang] as typeof messages.resources.en).settings;
     assert.ok(s.retry.trim());
     assert.ok(s.saveErrorDetail.includes("{{detail}}"));
   }
+});
+
+test("stripUndefinedForJson makes edited candidates valid for Paseo z.json() settings RPC", async () => {
+  const { z } = await import("zod");
+  const { RouterSettingsSchema, stripUndefinedForJson } = await import("../shared/settings.js");
+  const parsed = RouterSettingsSchema.parse({
+    tiers: [{
+      id: "tier-orchestrator",
+      name: "Orchestrator",
+      description: undefined,
+      candidates: [{
+        id: "orch-claude-opus",
+        provider: "claude",
+        model: "claude-opus-5-5",
+        modeId: "bypassPermissions",
+        thinkingOptionId: "medium",
+        enabled: true,
+        label: undefined,
+        healthCheckUrl: undefined,
+      }],
+    }],
+  });
+  assert.equal(z.json().safeParse(parsed).success, false);
+  const cleaned = stripUndefinedForJson(parsed);
+  assert.equal(z.json().safeParse(cleaned).success, true);
+  assert.equal(cleaned.tiers[0].candidates[0].thinkingOptionId, "medium");
+  assert.equal("healthCheckUrl" in cleaned.tiers[0].candidates[0], false);
 });

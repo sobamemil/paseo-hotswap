@@ -28,6 +28,11 @@ export const RouterSettingsSchema = z.object({
 
 export type RouterSettings = z.infer<typeof RouterSettingsSchema>;
 
+/** Strip explicit undefined keys so parsed settings pass Paseo's Zod z.json() settings RPC validator. */
+export function stripUndefinedForJson<T>(value: T): T {
+  return JSON.parse(JSON.stringify(value)) as T;
+}
+
 export const routerSettings = defineSettings({
   id: "router",
   scope: "host",

@@ -9,7 +9,7 @@ import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { isLoopbackHttpUrl } from "../shared/constants";
 import { suggestTiersRpc, type SuggestionPreset } from "../shared/rpc";
 import { messages } from "./i18n";
-import { routerSettings, RouterSettingsSchema, type RouterSettings } from "../shared/settings";
+import { routerSettings, RouterSettingsSchema, stripUndefinedForJson, type RouterSettings } from "../shared/settings";
 import {
   candidateKey, resolveFriendlyDisplay, type CatalogProvider, type ModelTier, type RouteCandidate,
 } from "../shared/types";
@@ -270,6 +270,7 @@ export function RouterSettingsScreen({ host, layout, theme, openScreen }: Settin
       toast.error(t("settings.saveErrorDetail", { detail }));
       return;
     }
+    const jsonSafe = stripUndefinedForJson(parsed.data);
     setValidationError(null);
     setSaveFailed(false);
     if (!inFlightRef.current) {
@@ -281,12 +282,12 @@ export function RouterSettingsScreen({ host, layout, theme, openScreen }: Settin
         if (!inFlightRef.current) {
           waitingForRevisionRef.current = null;
         }
-        pendingRef.current = parsed.data;
+        pendingRef.current = jsonSafe;
         setQueueTick(n => n + 1);
       }, debounceMs);
       return;
     }
-    pendingRef.current = parsed.data;
+    pendingRef.current = jsonSafe;
     setQueueTick(n => n + 1);
   }, [t, toast]);
 
