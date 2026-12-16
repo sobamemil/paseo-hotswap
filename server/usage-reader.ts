@@ -1,5 +1,5 @@
 import type { PaseoApi, PaseoProviderUsageResult } from "@getpaseo/client";
-import type { UsageWindowKind, UsageWindowSnapshot } from "../shared/types.js";
+import { splitAccountTag, type CatalogProvider, type UsageWindowKind, type UsageWindowSnapshot } from "../shared/types.js";
 
 export interface UsageAssessment {
   /** Failed verification is distinct from a successful lookup without quota data. */
@@ -10,7 +10,16 @@ export interface UsageAssessment {
   resetsAt: string | null;
   detail: string;
 }
-interface ReadOptions { forceRefresh?: boolean; timeoutMs?: number }
+export interface UsageProviderInfo {
+  baseProvider?: string;
+  label?: string;
+}
+interface ReadOptions {
+  forceRefresh?: boolean;
+  timeoutMs?: number;
+  providerInfo?: UsageProviderInfo;
+  catalog?: readonly CatalogProvider[];
+}
 export interface UsageResetObservation {
   provider: string;
   model: string;
@@ -30,20 +39,138 @@ const unknown = (): UsageAssessment => ({
   exhausted: false, remainingPct: null, resetsAt: null, detail: "Usage unknown",
 });
 
-function matchesWindow(provider: string, model: string, entry: Usage, window: Window): boolean {
-  const label = [window.id, window.label, window.shortLabel].join(" ").toLowerCase();
-  if (provider === "antigravity" || provider === "better-paseo-antigravity") {
+function windowLabel(window: Window): string {
+  if (!window) return "";
+  return [window.id, window.label, window.shortLabel].filter(Boolean).join(" ").toLowerCase();
+}
+
+function isAntigravityFamily(provider: string, baseProvider?: string): boolean {
+  return provider === "antigravity"
+    || provider === "better-paseo-antigravity"
+    || provider.startsWith("better-paseo-antigravity-")
+    || baseProvider === "antigravity";
+}
+
+function matchesWindow(
+  provider: string,
+  model: string,
+  entry: Usage,
+  window: Window,
+  baseProvider?: string,
+): boolean {
+  const label = windowLabel(window);
+  const labels = entry.windows.map(windowLabel);
+  const dataDrivenAntigravity = labels.some(text => text.includes("gemini"))
+    && labels.some(text => /3p|claude|gpt/.test(text));
+  if (isAntigravityFamily(provider, baseProvider) || dataDrivenAntigravity) {
     if (/claude|gpt/.test(model)) return /3p|claude|gpt/.test(label);
     if (model.includes("gemini")) return label.includes("gemini");
   }
-  if (provider === "opencode" && model.includes("/")) {
+  if ((provider === "opencode" || baseProvider === "opencode") && model.includes("/")) {
     const sub = model.split("/")[0];
-    const source = entry.providerId.toLowerCase().slice(provider.length).replace(/^[\s/:_]+/, "");
+    const entryId = entry.providerId.toLowerCase();
+    const sourceBase = entryId.startsWith("opencode") ? "opencode" : provider;
+    const source = entryId.slice(sourceBase.length).replace(/^[\s/:]+/, "");
     if (source) return source === sub || source.startsWith(sub + "/");
     const normalized = label.replace(/[\s_-]+/g, "");
     return normalized.includes(sub.replace(/[\s_-]+/g, ""));
   }
   return true;
+}
+
+function normalizeHint(value: string): string {
+  return value.trim().toLowerCase().replace(/[\s_-]+/g, " ");
+}
+
+function labelHints(provider: string, label?: string, baseProvider?: string): string[] {
+  const hints = new Set<string>();
+  const suffix = provider.startsWith("better-paseo-antigravity-")
+    ? provider.slice("better-paseo-antigravity-".length)
+    : baseProvider && provider.startsWith(baseProvider + "-")
+      ? provider.slice(baseProvider.length + 1)
+      : null;
+  if (label?.trim()) {
+    const { base, tag } = splitAccountTag(label);
+    if (tag || !suffix) {
+      hints.add(normalizeHint(label));
+    }
+    if (tag) {
+      hints.add(normalizeHint(tag));
+      hints.add(normalizeHint(`${base} ${tag}`));
+      hints.add(normalizeHint(`${base} (${tag})`));
+    }
+  }
+  if (suffix) {
+    hints.add(normalizeHint(suffix));
+    if (label?.trim()) {
+      const { base } = splitAccountTag(label);
+      hints.add(normalizeHint(`${base} ${suffix}`));
+      hints.add(normalizeHint(`${base} (${suffix})`));
+    }
+    if (baseProvider) {
+      hints.add(normalizeHint(`${baseProvider} ${suffix}`));
+      hints.add(normalizeHint(`${baseProvider} (${suffix})`));
+    }
+  }
+  return [...hints].filter(Boolean);
+}
+
+function displayMatchesHint(entry: Usage, hints: readonly string[]): boolean {
+  const display = normalizeHint(entry.displayName ?? "");
+  if (!display) {
+    return false;
+  }
+  return hints.some(hint => display === hint || display === normalizeHint(hint.replace(/[()]/g, " ")));
+}
+
+function uniqueDisplayMatch(entries: Usage[], hints: readonly string[]): Usage | null {
+  const matched = entries.filter(entry => displayMatchesHint(entry, hints));
+  return matched.length === 1 ? matched[0] : null;
+}
+
+function matchesSource(entry: Usage, source: string): boolean {
+  const id = entry.providerId.trim().toLowerCase();
+  return id === source || (id.startsWith(source) && /^[\s/:]/.test(id.slice(source.length)));
+}
+
+function selectEntries(
+  entries: Usage[],
+  provider: string,
+  baseProvider: string | undefined,
+  label: string | undefined,
+): Usage[] | null {
+  const directSources = provider === "antigravity" || provider === "better-paseo-antigravity"
+    ? ["antigravity", "better-paseo-antigravity"]
+    : [provider];
+  const direct = entries.filter(entry => directSources.some(source => matchesSource(entry, source)));
+  const hints = labelHints(provider, label, baseProvider);
+  if (direct.length > 0) {
+    const bySource = new Map<string, Usage[]>();
+    for (const entry of direct) {
+      const key = entry.providerId.trim().toLowerCase();
+      bySource.set(key, [...(bySource.get(key) ?? []), entry]);
+    }
+    const duplicated = [...bySource.values()].filter(group => group.length > 1);
+    if (duplicated.length === 0) {
+      return direct;
+    }
+    const matched = uniqueDisplayMatch(direct, hints);
+    return matched ? [matched] : null;
+  }
+  const inferredBase = baseProvider
+    ?? (provider.startsWith("better-paseo-antigravity-") ? "antigravity" : undefined);
+  if (!inferredBase || inferredBase === provider) {
+    return [];
+  }
+  const baseSources = inferredBase === "antigravity"
+    ? ["antigravity", "better-paseo-antigravity"]
+    : [inferredBase];
+  const baseEntries = entries.filter(entry => baseSources.some(source => matchesSource(entry, source)));
+  if (baseEntries.length === 0) {
+    return [];
+  }
+  const matched = uniqueDisplayMatch(baseEntries, hints);
+  return matched ? [matched] : null;
 }
 
 const WINDOW_KIND_ORDER: Record<UsageWindowKind, number> = {
@@ -73,20 +200,30 @@ function isMoreRestrictive(candidate: UsageWindowSnapshot, existing: UsageWindow
   return Boolean(candidate.resetsAt && !existing.resetsAt);
 }
 
-function assessWindows(entries: Usage[], provider: string, model: string, threshold: number): UsageAssessment {
+function assessWindows(
+  entries: Usage[],
+  provider: string,
+  model: string,
+  threshold: number,
+  options: ReadOptions = {},
+): UsageAssessment {
   const result = unknown();
   const deduped = new Map<string, UsageWindowSnapshot>();
-  const aliases = /^(better-paseo-)?antigravity$/.test(provider)
-    ? ["antigravity", "better-paseo-antigravity"] : [provider];
-  for (const entry of entries) {
-    const id = entry.providerId.trim().toLowerCase();
-    if (!aliases.some(name => id === name || (id.startsWith(name) && /^[\s/:_]/.test(id.slice(name.length))))) continue;
+  const catalogProvider = options.catalog?.find(entry => entry.id.trim().toLowerCase() === provider);
+  const baseProvider = (options.providerInfo?.baseProvider ?? catalogProvider?.baseProvider)
+    ?.trim().toLowerCase() || undefined;
+  const label = options.providerInfo?.label ?? catalogProvider?.label;
+  const selected = selectEntries(entries, provider, baseProvider, label);
+  if (selected === null) {
+    return unknown();
+  }
+  for (const entry of selected) {
     if (entry.status === "unavailable" || entry.status === "error") {
       result.unverified = true;
       continue;
     }
     for (const win of entry.windows) {
-      if (!win || !matchesWindow(provider, model, entry, win)) continue;
+      if (!win || !matchesWindow(provider, model, entry, win, baseProvider)) continue;
       const used = win.usedPct, left = win.remainingPct;
       const remaining = used != null && used >= 100 ? 0 : (left ?? (used == null ? null : 100 - used));
       if (remaining == null || !Number.isFinite(remaining)) continue;
@@ -187,7 +324,7 @@ export function createUsageReader({ cacheTtlMs = 15_000 }: { cacheTtlMs?: number
             timer = setTimeout(() => reject(new Error("Usage timeout")), options.timeoutMs ?? 1200);
           }),
         ]);
-        const assessment = assessWindows(entries, id, name, minRemainingPct);
+        const assessment = assessWindows(entries, id, name, minRemainingPct, options);
         notifyExhaustedResets(id, name, assessment);
         return assessment;
       } catch {

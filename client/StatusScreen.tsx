@@ -12,7 +12,7 @@ import {
 } from "../shared/rpc";
 import { routerSettings } from "../shared/settings";
 import {
-  candidateKey, canonicalModelKey, resolveFriendlyDisplay,
+  candidateKey, canonicalModelKey, distinctProviderLabel, resolveFriendlyDisplay,
   type CandidateHealth, type CatalogProvider, type RoutingEventKind, type UsageWindowSnapshot,
 } from "../shared/types";
 import { routerKey, useCatalog, useRouterState } from "./RouterPill";
@@ -211,7 +211,9 @@ export function ModelFields({ providers, choice, onChange, advanced = false }: {
   const hasModel = Boolean(choice.model.trim());
   return (
     <>
-      <ChoiceField label={t("model.provider")} items={providers} value={choice.provider}
+      <ChoiceField label={t("model.provider")}
+        items={providers.map(provider => ({ ...provider, label: distinctProviderLabel(providers, provider) }))}
+        value={choice.provider}
         onChange={value => onChange({ provider: value, model: "" })} />
       {hasProvider && (
         <ChoiceField key={"model:" + choice.provider} label={t("model.model")} items={provider?.models ?? []} value={choice.model}

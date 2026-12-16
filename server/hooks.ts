@@ -79,12 +79,13 @@ export function createPreflightWarmer({ getSettings, healthProber, usageReader }
       const settings = await getSettings();
       if (started || !settings.enabled || !settings.preflightEnabled) return;
       started = true;
-      background(() => healthProber.getCatalogProviders(paseo, { cwd }));
+      const catalog = await buildCatalog(paseo, healthProber, { cwd }).catch(() => []);
       // One assessment populates the shared usage snapshot for all providers.
       const first = settings.tiers.flatMap(tier => tier.candidates).find(c => c.enabled);
       if (settings.usePaseoUsageApi && first) {
         await usageReader.assess(paseo, first.provider, first.model, settings.minRemainingPct,
-          { timeoutMs: PREFLIGHT_HARD_CAP_MS });
+          { timeoutMs: PREFLIGHT_HARD_CAP_MS, catalog,
+            providerInfo: catalog.find(entry => entry.id.toLowerCase() === first.provider.toLowerCase()) });
       }
     });
   };

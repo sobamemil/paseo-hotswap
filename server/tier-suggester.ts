@@ -36,25 +36,44 @@ const reviewerName = /\b(?:reviewer|carbon|opus|o1|reasoner|r1|magistral)\b/i;
 const workerName = /\b(?:worker|astra|codex|sonnet|devstral|codestral|coder|grok[ -]?code)\b/i;
 const orchestratorName = /\b(?:neon|pro|gpt[ -]?(?:5|4\.1)|o[34]|grok[ -]?[34]|mistral[ -]?large|kimi[ -]?k\d|glm[ -]?[45]|v3)\b/i;
 
-function isLocalModel(provider: string, model: CatalogModel, normalizedName: string): boolean {
-  if (/^opencode-(go|zen|cloud)(?:$|[ .:/_-])/i.test(provider)) return false;
-  if (localPrefix.test(provider)) return true;
-  if (/^opencode(?:$|[ .:/_-])/i.test(provider)) {
+function providerFamily(provider: CatalogProvider): string {
+  const id = provider.id.trim().toLowerCase();
+  if (provider.baseProvider?.trim()) {
+    return provider.baseProvider.trim().toLowerCase();
+  }
+  return id.startsWith("better-paseo-antigravity-") ? "antigravity" : id;
+}
+
+function isDerivedProvider(provider: CatalogProvider): boolean {
+  const id = provider.id.trim().toLowerCase();
+  return id.startsWith("better-paseo-antigravity-")
+    || Boolean(provider.baseProvider?.trim() && provider.baseProvider.trim().toLowerCase() !== id);
+}
+
+function isLocalModel(provider: CatalogProvider, model: CatalogModel, normalizedName: string): boolean {
+  const id = provider.id.trim().toLowerCase();
+  const base = provider.baseProvider?.trim().toLowerCase();
+  const family = providerFamily(provider);
+  if (/^opencode-(go|zen|cloud)(?:$|[ .:/_-])/i.test(id)
+    || (base !== undefined && /^opencode-(go|zen|cloud)$/.test(base))) return false;
+  if (family === "antigravity" || id.startsWith("better-paseo-antigravity-")) return false;
+  if (localPrefix.test(id) || (base !== undefined && localPrefix.test(base))) return true;
+  if (id === "opencode" || base === "opencode" || /^opencode(?:$|[ .:/_-])/i.test(id)) {
     const upstream = model.id.split("/", 1)[0].toLowerCase();
     if (model.id.includes("/") && cloudProviders.has(upstream)) return false;
     return (model.id.includes("/") && localPrefix.test(upstream)) ||
       model.tags?.some(tag => tag.toLowerCase() === "local") === true ||
       /[(,]\s*local\s*[,)]/i.test(model.label);
   }
-  const normalizedProvider = provider.trim().toLowerCase();
-  if (cloudProviders.has(normalizedProvider) || cloudProviders.has(normalizedProvider.split(/[:/]/, 1)[0])) {
+  if (cloudProviders.has(id) || cloudProviders.has(id.split(/[:/]/, 1)[0])
+    || (base !== undefined && cloudProviders.has(base))) {
     return false;
   }
   return localPrefix.test(model.id) ||
-    (/^custom(?:$|[ .:/_-])/i.test(provider) && localFamily.test(normalizedName));
+    (/^custom(?:$|[ .:/_-])/i.test(id) && localFamily.test(normalizedName));
 }
 
-function classifyTier(provider: string, model: CatalogModel, hasOpus: boolean): TierGroup {
+function classifyTier(provider: CatalogProvider, model: CatalogModel, hasOpus: boolean): TierGroup {
   const name = (model.id + " " + model.label).replaceAll("_", "-");
   if (isLocalModel(provider, model, name)) return "local";
   if (fastName.test(name)) return "fast";
@@ -62,7 +81,7 @@ function classifyTier(provider: string, model: CatalogModel, hasOpus: boolean): 
   return flagshipName.test(name) ? "flagship" : "fast";
 }
 
-function classifyRole(provider: string, model: CatalogModel): RoleGroup {
+function classifyRole(provider: CatalogProvider, model: CatalogModel): RoleGroup {
   const name = (model.id + " " + model.label).replaceAll("_", "-");
   if (isLocalModel(provider, model, name)) return "local";
   if (reviewerName.test(name)) return "reviewer";
@@ -86,31 +105,95 @@ function thinking(model: CatalogModel, group: Group) {
   return options.find(option => option.id === preference)?.id ?? options.find(option => option.isDefault)?.id;
 }
 
+interface SuggestionEntry {
+  key: string;
+  provider: CatalogProvider;
+  model: CatalogModel;
+  index: number;
+  derived: boolean;
+  family: string;
+}
+
+function orderGroupEntries(entries: SuggestionEntry[]): SuggestionEntry[] {
+  const clusterOf = (entry: SuggestionEntry) =>
+    entry.family + "::" + entry.model.id.trim().toLowerCase();
+  const clusterFirst = new Map<string, number>();
+  const clusterHasPrimary = new Set<string>();
+  for (const entry of entries) {
+    const cluster = clusterOf(entry);
+    if (!entry.derived) {
+      clusterHasPrimary.add(cluster);
+      clusterFirst.set(cluster, Math.min(clusterFirst.get(cluster) ?? entry.index, entry.index));
+    } else if (!clusterFirst.has(cluster)) {
+      clusterFirst.set(cluster, entry.index);
+    }
+  }
+  return [...entries].sort((a, b) => {
+    const aCluster = clusterOf(a);
+    const bCluster = clusterOf(b);
+    const aRank = isDerivedProvider(a.provider) && !clusterHasPrimary.has(aCluster) ? 1 : 0;
+    const bRank = isDerivedProvider(b.provider) && !clusterHasPrimary.has(bCluster) ? 1 : 0;
+    return aRank - bRank
+      || (clusterFirst.get(aCluster) ?? a.index) - (clusterFirst.get(bCluster) ?? b.index)
+      || Number(a.derived) - Number(b.derived)
+      || a.index - b.index;
+  });
+}
+
+function groupCap(entries: SuggestionEntry[]): number {
+  const primaryClusters = new Set(entries
+    .filter(entry => !entry.derived)
+    .map(entry => entry.family + "::" + entry.model.id.trim().toLowerCase()));
+  const pairedBackups = entries.filter(entry => entry.derived
+    && primaryClusters.has(entry.family + "::" + entry.model.id.trim().toLowerCase())).length;
+  return Math.min(12, 6 + pairedBackups);
+}
+
 export function suggestStarterTiers(
   catalog: readonly CatalogProvider[],
   preset: SuggestionPreset = "tier",
 ): { tiers: ModelTier[]; detectedModels: number } {
-  const unique = new Map<string, { provider: string; model: CatalogModel }>();
+  const catalogIds = new Set(catalog.map(provider => provider.id.trim().toLowerCase()));
+  const unique = new Map<string, SuggestionEntry>();
   for (const provider of catalog) {
     if (provider.status === "unavailable" || !provider.id.trim()) continue;
     for (const model of provider.models) {
       if (!model.id.trim()) continue;
       const key = candidateKey(provider.id, model.id);
-      if (!unique.has(key)) unique.set(key, { provider: provider.id, model });
+      if (!unique.has(key)) {
+        const id = provider.id.trim().toLowerCase();
+        const dash = id.lastIndexOf("-");
+        const suffixDerived = dash > 0 && catalogIds.has(id.slice(0, dash));
+        unique.set(key, {
+          key, provider, model, index: unique.size,
+          derived: isDerivedProvider(provider) || suffixDerived,
+          family: provider.baseProvider?.trim()
+            ? providerFamily(provider)
+            : suffixDerived ? id.slice(0, dash) : providerFamily(provider),
+        });
+      }
     }
   }
   const hasOpus = preset === "tier" && [...unique.values()].some(({ model }) => /\bopus\b/i.test(model.id + " " + model.label));
   const order = presetOrder[preset];
-  const groups = Object.fromEntries(order.map(group => [group, [] as ModelTier["candidates"]])) as Record<Group, ModelTier["candidates"]>;
-  for (const [key, { provider, model }] of unique) {
-    const group = preset === "role" ? classifyRole(provider, model) : classifyTier(provider, model, hasOpus);
-    if (groups[group].length >= 6) continue;
-    const thinkingOptionId = thinking(model, group);
-    groups[group].push({
-      id: key, provider, model: model.id, label: model.label.trim() || model.id, enabled: true,
-      ...(thinkingOptionId ? { thinkingOptionId } : {}),
-    });
+  const buckets = Object.fromEntries(order.map(group => [group, [] as SuggestionEntry[]])) as Record<Group, SuggestionEntry[]>;
+  for (const entry of unique.values()) {
+    const group = preset === "role"
+      ? classifyRole(entry.provider, entry.model)
+      : classifyTier(entry.provider, entry.model, hasOpus);
+    buckets[group].push(entry);
   }
+  const groups = Object.fromEntries(order.map(group => {
+    const ordered = orderGroupEntries(buckets[group]);
+    const candidates = ordered.slice(0, groupCap(ordered)).map(({ key, provider, model }) => {
+      const thinkingOptionId = thinking(model, group);
+      return {
+        id: key, provider: provider.id, model: model.id, label: model.label.trim() || model.id, enabled: true,
+        ...(thinkingOptionId ? { thinkingOptionId } : {}),
+      };
+    });
+    return [group, candidates];
+  })) as Record<Group, ModelTier["candidates"]>;
   const tiers: ModelTier[] = [];
   for (const group of order) {
     const candidates = groups[group];

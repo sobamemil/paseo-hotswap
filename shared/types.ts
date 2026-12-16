@@ -161,6 +161,7 @@ export const CatalogModeSchema = z.object({
 export const CatalogProviderSchema = z.object({
   id: z.string(),
   label: z.string(),
+  baseProvider: z.string().min(1).optional(),
   status: z.enum(["available", "unavailable", "unknown"]),
   models: z.array(CatalogModelSchema).default([]),
   modes: z.array(CatalogModeSchema).default([]),
@@ -223,6 +224,57 @@ export function formatCandidateDisplay(provider: string, model: string): string 
   return `${provider} / ${model}`;
 }
 
+const ACCOUNT_TAG_REDUNDANT = /gpt|claude|gemini|opus|sonnet|haiku|astra|neon|carbon|local|plan|proxy|engine|model|api|free|preview|persistent/i;
+
+export function splitAccountTag(label: string): { base: string; tag: string | null } {
+  const match = /^(.+?)\s*\(([^()]+)\)\s*$/.exec(label.trim());
+  if (!match) {
+    return { base: label.trim(), tag: null };
+  }
+  const tag = match[2].trim();
+  if (!tag || tag.length > 24 || /[·,/:]/.test(tag) || ACCOUNT_TAG_REDUNDANT.test(tag)) {
+    return { base: label.trim(), tag: null };
+  }
+  return { base: match[1].trim(), tag };
+}
+
+function normalizedProviderBase(label: string): string {
+  const { base } = splitAccountTag(label);
+  return /^better[ -]paseo[ -]antigravity$/i.test(base) ? "Antigravity" : base;
+}
+
+function accountSuffix(provider: CatalogProvider): string | null {
+  const id = provider.id.trim().toLowerCase();
+  if (id.startsWith("better-paseo-antigravity-")) {
+    return id.slice("better-paseo-antigravity-".length) || null;
+  }
+  const base = provider.baseProvider?.trim().toLowerCase();
+  if (base && id.startsWith(base + "-")) {
+    return id.slice(base.length + 1) || null;
+  }
+  const dash = id.lastIndexOf("-");
+  return dash > 0 && dash + 1 < id.length ? id.slice(dash + 1) : null;
+}
+
+/** Distinct display label for one provider among possible same-family accounts. */
+export function distinctProviderLabel(
+  providers: readonly CatalogProvider[],
+  provider: CatalogProvider,
+): string {
+  const { base, tag } = splitAccountTag(provider.label || provider.id);
+  const normalizedBase = normalizedProviderBase(provider.label || provider.id);
+  if (tag) {
+    return `${normalizedBase} (${tag})`;
+  }
+  const duplicates = providers.filter(entry =>
+    normalizedProviderBase(entry.label || entry.id).toLowerCase() === normalizedBase.toLowerCase());
+  if (duplicates.length < 2) {
+    return normalizedBase;
+  }
+  const suffix = accountSuffix(provider);
+  return suffix ? `${normalizedBase} (${suffix})` : normalizedBase;
+}
+
 export function resolveFriendlyDisplay(
   providers: readonly CatalogProvider[],
   providerId: string,
@@ -232,7 +284,7 @@ export function resolveFriendlyDisplay(
   const model = provider?.models.find(
     m => m.id.toLowerCase() === modelId.toLowerCase() || m.aliases.some(a => a.toLowerCase() === modelId.toLowerCase()),
   );
-  const providerLabel = provider?.label || providerId;
+  const providerLabel = provider ? distinctProviderLabel(providers, provider) : providerId;
   const modelLabel = model?.label || modelId;
   return { providerLabel, modelLabel, combined: `${providerLabel} · ${modelLabel}` };
 }

@@ -3,7 +3,8 @@ import test from "node:test";
 import type { PaseoApi } from "@getpaseo/client";
 import { RouterSettingsSchema } from "../shared/settings";
 import { CatalogProviderSchema, ModelTierSchema, type CatalogProvider, type ModelTier } from "../shared/types";
-import { createHealthProber } from "./health-probe";
+import { buildCatalog } from "./catalog";
+import { createHealthProber, type HealthProber } from "./health-probe";
 import { createUsageReader } from "./usage-reader";
 import { evaluateAllTiersHealth, evaluateRoute, findTierForRequest, isReadOnlyMode, resolveTargetMode, resolveTargetThinking } from "./router-engine";
 
@@ -250,12 +251,14 @@ test("usage requires an exact or delimited provider and does not leak across ali
     ] }) });
     return (await createUsageReader().assess(api, provider, "claude", 0)).remainingPct;
   };
-  for (const id of ["claude", "Claude team", "claude/org", "claude:org", "claude_daily"]) {
+  for (const id of ["claude", "Claude team", "claude/org", "claude:org"]) {
     assert.equal(await remaining("claude", id), 0, id);
   }
-  for (const id of ["claude-work", "claudex", "claude.other"]) {
+  for (const id of ["claude-work", "claudex", "claude.other", "claude_daily", "codex_2"]) {
     assert.equal(await remaining("claude", id), null, id);
   }
+  assert.equal(await remaining("codex", "codex_2"), null);
+  assert.equal(await remaining("codex", "codex"), 0);
   for (const from of ["antigravity", "better-paseo-antigravity"]) {
     for (const id of ["antigravity", "better-paseo-antigravity"]) {
       assert.equal(await remaining(from, id + "/org"), 0);
@@ -408,6 +411,110 @@ test("build rejects unknown configured ranks with or without a catalog", () => {
   assert.equal(resolveTargetMode(request, candidate), undefined);
 });
 
+
+test("catalog propagates baseProvider and distinct labels without phantom providers", async () => {
+  const live = [
+    CatalogProviderSchema.parse({ id: "codex", label: "Codex", status: "available",
+      models: [{ id: "gpt", label: "GPT" }] }),
+    CatalogProviderSchema.parse({ id: "codex-2", label: "Codex", status: "available",
+      models: [{ id: "gpt", label: "GPT" }] }),
+    CatalogProviderSchema.parse({ id: "better-paseo-antigravity-work", label: "Better Paseo Antigravity",
+      status: "available", models: [{ id: "gemini", label: "Gemini" }] }),
+  ];
+  const healthProber: HealthProber = {
+    check: async () => ({ healthy: true, status: "healthy", detail: "OK" }),
+    getCatalogProviders: async () => live,
+    invalidate: () => {},
+  };
+  const paseo = { config: { get: async () => ({ config: { providers: {
+    "codex-2": { extends: " Codex ", label: "Codex (Work)" },
+    "better-paseo-antigravity-work": { label: "Antigravity (Work)" },
+    "acp-thing": { extends: "acp", models: ["m"] },
+    self: { extends: "self", models: ["m"] },
+    ghost: { extends: "codex", label: "Ghost" },
+    "claude-2": { extends: "claude", label: "Claude (Work)", models: ["sonnet"] },
+  } } }) } } as unknown as PaseoApi;
+  const result = await buildCatalog(paseo, healthProber);
+  const byId = new Map(result.map(provider => [provider.id, provider]));
+  assert.equal(byId.get("codex-2")?.baseProvider, "codex");
+  assert.equal(byId.get("codex-2")?.label, "Codex (Work)");
+  assert.equal(byId.get("better-paseo-antigravity-work")?.baseProvider, "antigravity");
+  assert.equal(byId.get("better-paseo-antigravity-work")?.label, "Antigravity (Work)");
+  assert.equal(byId.get("claude-2")?.baseProvider, "claude");
+  assert.equal(byId.get("claude-2")?.label, "Claude (Work)");
+  assert.equal("baseProvider" in (byId.get("codex") ?? {}), false);
+  assert.equal("baseProvider" in (byId.get("acp-thing") ?? {}), false);
+  assert.equal("baseProvider" in (byId.get("self") ?? {}), false);
+  assert.equal(byId.has("ghost"), false);
+});
+
+test("usage does not merge duplicate legacy accounts or inherit the wrong account", async () => {
+  const paseo = fakePaseo({ listUsage: async () => ({ providers: [
+    { providerId: "codex", displayName: "Codex", status: "available",
+      windows: [{ id: "weekly", remainingPct: 0 }] },
+    { providerId: "codex", displayName: "Codex (Work)", status: "available",
+      windows: [{ id: "weekly", remainingPct: 80 }] },
+  ] }) });
+  const reader = createUsageReader();
+  assert.equal((await reader.assess(paseo, "codex", "gpt", 2,
+    { providerInfo: { label: "Codex" } })).remainingPct, 0);
+  assert.equal((await reader.assess(paseo, "codex-2", "gpt", 2,
+    { providerInfo: { baseProvider: "codex", label: "Codex (Work)" } })).remainingPct, 80);
+  assert.equal((await reader.assess(paseo, "codex", "gpt", 2)).remainingPct, null);
+  assert.equal((await reader.assess(paseo, "codex-2", "gpt", 2,
+    { providerInfo: { baseProvider: "codex", label: "Codex (Other)" } })).detail, "Usage unknown");
+  assert.equal((await reader.assess(paseo, "codex_2", "gpt", 2)).remainingPct, null);
+});
+
+test("usage splits Antigravity account windows and fails safe on display mismatch", async () => {
+  const make = (displayName: string) => fakePaseo({ listUsage: async () => ({ providers: [
+    { providerId: "antigravity", displayName, status: "available", windows: [
+      { id: "gemini-5h", remainingPct: 90 }, { id: "3p-weekly", remainingPct: 0 }] },
+  ] }) });
+  const reader = createUsageReader();
+  const sub = make("Antigravity (Sub)");
+  assert.equal((await reader.assess(sub, "better-paseo-antigravity-sub", "gemini-4-neon", 2,
+    { providerInfo: { baseProvider: "antigravity", label: "Antigravity (Sub)" } })).remainingPct, 90);
+  assert.equal((await reader.assess(sub, "better-paseo-antigravity-sub", "claude-opus", 2,
+    { providerInfo: { baseProvider: "antigravity", label: "Antigravity (Sub)" } })).exhausted, true);
+  assert.equal((await reader.assess(make("Antigravity"), "better-paseo-antigravity-sub", "gemini-4-neon", 2,
+    { providerInfo: { baseProvider: "antigravity", label: "Antigravity (Sub)" } })).remainingPct, null);
+  const custom = fakePaseo({ listUsage: async () => ({ providers: [
+    { providerId: "custom-ag", displayName: "Custom", status: "available", windows: [
+      { id: "gemini-5h", remainingPct: 70 }, { id: "claude-weekly", remainingPct: 0 }] },
+  ] }) });
+  assert.equal((await reader.assess(custom, "custom-ag", "gemini-4-neon", 2)).remainingPct, 70);
+});
+
+test("router reroutes from an exhausted primary account to its second account", async () => {
+  const accounts: CatalogProvider[] = [
+    CatalogProviderSchema.parse({ id: "codex", label: "Codex", status: "available",
+      models: [{ id: "gpt", label: "GPT" }] }),
+    CatalogProviderSchema.parse({ id: "codex-2", label: "Codex (Work)", status: "available",
+      baseProvider: "codex", models: [{ id: "gpt", label: "GPT" }] }),
+  ];
+  const tier = ModelTierSchema.parse({ id: "accounts", name: "Accounts", candidates: [
+    { id: "a1", provider: "codex", model: "gpt" },
+    { id: "a2", provider: "codex-2", model: "gpt" },
+  ] });
+  const paseo = fakePaseo({ listUsage: async () => ({ providers: [
+    { providerId: "codex", displayName: "Codex", status: "available",
+      windows: [{ id: "weekly", remainingPct: 0 }] },
+    { providerId: "codex", displayName: "Codex (Work)", status: "available",
+      windows: [{ id: "weekly", remainingPct: 80 }] },
+  ] }) });
+  const decision = await evaluateRoute({
+    request: { provider: "codex", model: "gpt" },
+    catalog: accounts,
+    settings: RouterSettingsSchema.parse({ tiers: [tier], usePaseoUsageApi: true }),
+    store: { isCoolingDown: () => null },
+    usageReader: createUsageReader(),
+    healthProber: { check: async () => ({ healthy: true, status: "healthy" as const, detail: "OK" }) },
+    paseo,
+  });
+  assert.equal(decision.action, "reroute");
+  assert.equal(decision.target?.provider, "codex-2");
+});
 test("plan stays read-only when full-access is configured", () => {
   const providers = structuredClone(catalog);
   providers[1].modes.push({ id: "full-access", label: "Full", isUnattended: true });

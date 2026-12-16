@@ -431,6 +431,24 @@ test("archiveSupersededSession defaults on, wires direct timeline navigation and
   }
 });
 
+
+test("multi-account docs cover derived providers and keep prose formatting clean", async () => {
+  const docs = await Promise.all(["README.md", "OVERVIEW.md", "OVERVIEW.ko.md"]
+    .map(name => readFile(join(process.cwd(), name), "utf8")));
+  for (const doc of docs) {
+    const start = doc.search(/^## (?:Multi-account setup|멀티 계정 설정)$/m);
+    assert.ok(start >= 0);
+    const section = doc.slice(start, doc.indexOf("\n## ", start + 3));
+    assert.match(section, /extends/);
+    assert.match(section, /CODEX_HOME/);
+    assert.match(section, /CLAUDE_CONFIG_DIR/);
+    assert.match(section, /better-paseo-antigravity-/);
+    assert.match(section, /`~\/\.paseo\/config\.json`/);
+    assert.doesNotMatch(section, /~~|<del>|—|;/);
+  }
+  assert.match(docs[0], /Account 1 → Account 2/);
+  assert.match(docs[2], /계정 1 → 계정 2/);
+});
 test("settings offer refusal with English and Korean labels", async () => {
   const ast = await screen("SettingsScreen");
   assert.match(ast.text, /value: "refuse", label: t\("tier.refuse"\)/);

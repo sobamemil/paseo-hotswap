@@ -1,4 +1,4 @@
-import { resolveFriendlyDisplay, type CatalogProvider } from "../shared/types";
+import { distinctProviderLabel, resolveFriendlyDisplay, splitAccountTag, type CatalogProvider } from "../shared/types";
 
 type ActiveModel = {
   provider?: string | null;
@@ -37,6 +37,7 @@ const AGGREGATOR_PROVIDERS = new Set(["opencode", "openrouter", "litellm", "gate
 
 const PROVIDER_ALIASES: Readonly<Record<string, string>> = {
   "claude-code": "Claude Code",
+  "better-paseo-antigravity": "Antigravity",
   "gemini-cli": "Gemini CLI",
   "azure-openai": "Azure OpenAI",
   "amazon-bedrock": "Bedrock",
@@ -125,16 +126,26 @@ function isAggregatorProvider(providerId: string, providerLabel: string): boolea
 }
 
 function stripTrailingParenthetical(value: string): string {
-  return value.replace(/\s*\([^()]*\)\s*$/, "").trim();
+  const { base, tag } = splitAccountTag(value);
+  return tag ? value.trim() : base.replace(/\s*\([^()]*\)\s*$/, "").trim();
 }
 
 export function formatProviderLabel(raw: string): string {
   const clean = readable(raw);
   if (!clean) return "";
+  const { base: taggedBase, tag } = splitAccountTag(clean);
+  if (tag) {
+    return `${formatProviderLabel(taggedBase)} (${tag})`;
+  }
+  const slug = clean.trim().toLowerCase();
+  if (slug.startsWith("better-paseo-antigravity-")) {
+    return `Antigravity (${slug.slice("better-paseo-antigravity-".length)})`;
+  }
   const base = stripTrailingParenthetical(clean) || clean;
+  const lower = base.toLowerCase();
+  if (lower === "better paseo antigravity" || lower === "better-paseo-antigravity") return "Antigravity";
   if (/[A-Z]/.test(base) && /\s/.test(base)) return base;
 
-  const lower = base.toLowerCase();
   if (Object.hasOwn(PROVIDER_ALIASES, lower)) return PROVIDER_ALIASES[lower];
 
   const stripped = lower
@@ -274,7 +285,9 @@ export function activeModelDisplay({ providers, provider, model }: ActiveModel) 
   const rawModelRemainder = slash && subProviderRaw ? slash[2] : raw;
 
   const upstream = formatProviderLabel(subProviderRaw);
-  const host = (catalogProvider && stripTrailingParenthetical(readable(resolvedProvider))) || formatProviderLabel(id);
+  const host = catalogProvider
+    ? formatProviderLabel(distinctProviderLabel(providers, catalogProvider))
+    : formatProviderLabel(id);
   // OpenRouter namespaces identify model publishers. OpenCode prefixes identify the active provider.
   const publisher = id.toLowerCase() === "openrouter" && upstream !== host ? upstream : "";
   const shortProvider = publisher ? host : upstream || host;
@@ -338,6 +351,36 @@ function fits(text: string): boolean {
 /** Shorten only the outside label. The tooltip and popover retain the full identity. */
 export function compactPillLabel(providerLabel: string, modelLabel: string): string {
   const name = formatProviderLabel(providerLabel);
+  const { base: taggedBase, tag } = splitAccountTag(name);
+  if (tag) {
+    const provider = PILL_PROVIDERS.get(taggedBase.toLowerCase()) ?? taggedBase;
+    let taggedModel = compactModelName(modelLabel)
+      .replace(/\s+Codex\b/i, "")
+      .replace(/^Claude\s+/i, "")
+      .replace(/^Gemini\s+(\d+(?:\.\d+)*)/i, "G$1")
+      .replace(/^(G[\d.]+ )Hydrogen\b/i, "$1Hydro")
+      .replace(/^GPT-(\d+(?:\.\d+)*[a-z]?)\s+(?=\S)/i, "$1 ");
+    if (!taggedModel || taggedBase.toLowerCase() === taggedModel.toLowerCase()) {
+      return fitPillText(`${provider}(${tag})`, PILL_LIMIT);
+    }
+    const withoutVersion = taggedModel.replace(/^\d+(?:\.\d+)*\s+/, "");
+    const shortProvider = provider === "Codex" ? "CDX"
+      : provider.split(/[\s_-]+/).filter(Boolean).length > 1
+        ? provider.split(/[\s_-]+/).filter(Boolean).map(word => Array.from(word)[0]).join("")
+        : provider.slice(0, 3);
+    const candidates = [
+      `${provider}(${tag})·${taggedModel}`,
+      `${provider}(${tag})·${withoutVersion}`,
+      `${shortProvider}(${tag})·${taggedModel}`,
+      `${shortProvider}(${tag})·${withoutVersion}`,
+    ];
+    const fitted = candidates.find(candidate => fits(candidate));
+    if (fitted) {
+      return fitted;
+    }
+    const prefix = `${shortProvider}(${tag})·`;
+    return prefix + fitPillText(withoutVersion, Math.max(1, PILL_LIMIT - Array.from(prefix).length));
+  }
   let provider = PILL_PROVIDERS.get(name.toLowerCase()) ?? name;
   let model = compactModelName(modelLabel);
   if (!provider) return fitPillText(model, PILL_LIMIT);

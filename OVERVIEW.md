@@ -22,6 +22,33 @@ Group your preferred models in priority order (for example **Flagship** with `Cl
 3. Order your backup models top to bottom, expand **Group options** if you want a fallback group or **Local only**, and save.
 4. Optionally add loopback HTTP health check URLs for local model servers, then open **HotSwap** in the sidebar to inspect live status, pause or resume models, or dry-run routes in the **Test** tab.
 
+## Multi-account setup
+
+Give each account its own provider entry in `~/.paseo/config.json` and a distinct label such as `Codex (Work)`. HotSwap keeps the accounts separate in labels, usage checks, and suggested groups.
+
+For Codex or Claude, derive the second account with `extends` and point it at its own home directory:
+
+```json
+{
+  "providers": {
+    "codex-2": {
+      "extends": "codex",
+      "label": "Codex (Work)",
+      "env": { "CODEX_HOME": "~/.codex-work" }
+    },
+    "claude-2": {
+      "extends": "claude",
+      "label": "Claude (Work)",
+      "env": { "CLAUDE_CONFIG_DIR": "~/.claude-work" }
+    }
+  }
+}
+```
+
+For Antigravity, name the custom provider `better-paseo-antigravity-<name>` without `extends`, for example `better-paseo-antigravity-work` with the label `Antigravity (Work)`. That naming alone does not isolate credentials. The wrapper behind the provider must use its own OS keychain entry or profile so the second account does not reuse the first account sign-in.
+
+Then stack the accounts in one HotSwap tier in order, for example Account 1 → Account 2 → another provider. When Account 1 reaches its limit, HotSwap tries Account 2 next and returns to Account 1 after its quota resets.
+
 ## Good to know
 
 - **Continuation chats**: Handoff opens a new chat in the same workspace with the original title, system prompt, up to 16 KB of redacted recent context inline, and up to 4 recent validated user images (5 MiB each, 10 MiB total). Longer chats write a `0600` overflow Markdown file (up to 100 KB) pruned after 48 hours.

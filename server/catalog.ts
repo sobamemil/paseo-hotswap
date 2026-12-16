@@ -15,6 +15,30 @@ function configuredModel(value: unknown): CatalogModel | null {
   return parsed.success && parsed.data.id.trim() ? parsed.data : null;
 }
 
+function resolveBaseProvider(id: string, profile: object): string | undefined {
+  const normalizedId = id.trim().toLowerCase();
+  if ("extends" in profile && typeof profile.extends === "string") {
+    const base = profile.extends.trim().toLowerCase();
+    if (base && base !== "acp" && base !== normalizedId) {
+      return base;
+    }
+  }
+  return normalizedId.startsWith("better-paseo-antigravity-") ? "antigravity" : undefined;
+}
+
+function applyProfile(provider: CatalogProvider, id: string, profile: object): void {
+  const baseProvider = resolveBaseProvider(id, profile);
+  if (baseProvider) {
+    provider.baseProvider = baseProvider;
+  }
+  if ("label" in profile && typeof profile.label === "string") {
+    const label = profile.label.trim();
+    if (label && label.toLowerCase() !== id.trim().toLowerCase()) {
+      provider.label = label;
+    }
+  }
+}
+
 /** Return only picker fields, never the raw provider or daemon configuration. */
 export async function buildCatalog(
   paseo: PaseoApi,
@@ -28,17 +52,29 @@ export async function buildCatalog(
   const result = new Map<string, CatalogProvider>();
   for (const provider of live) {
     const parsed = CatalogProviderSchema.safeParse(provider);
-    if (parsed.success) result.set(parsed.data.id, parsed.data);
+    if (parsed.success) {
+      if (!parsed.data.baseProvider && parsed.data.id.trim().toLowerCase().startsWith("better-paseo-antigravity-")) {
+        parsed.data.baseProvider = "antigravity";
+      }
+      result.set(parsed.data.id, parsed.data);
+    }
   }
   for (const [id, profile] of Object.entries(providers ?? {})) {
     const entries: unknown[] = [
       ...(Array.isArray(profile.models) ? profile.models : []),
       ...(profile.additionalModels ?? []),
     ];
-    if (!entries.length) continue;
+    if (!entries.length) {
+      const live = result.get(id);
+      if (live) {
+        applyProfile(live, id, profile);
+      }
+      continue;
+    }
     const provider: CatalogProvider = result.get(id) ?? {
       id, label: id, status: profile.enabled === false ? "unavailable" : "unknown", models: [], modes: [],
     };
+    applyProfile(provider, id, profile);
     const models = new Map(provider.models.map(m => [m.id, m]));
     for (const entry of entries) {
       const model = configuredModel(entry);

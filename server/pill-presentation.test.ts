@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { activeModelDisplay, compactPillLabel, mergeAgentRoute, resolvePillPresentation, shouldInvalidateRevision } from "../client/pill-presentation";
+import { activeModelDisplay, compactPillLabel, formatProviderLabel, mergeAgentRoute, resolvePillPresentation, shouldInvalidateRevision } from "../client/pill-presentation";
 import { CatalogProviderSchema } from "../shared/types";
 
 const uuid = "f44d238e-b5e1-49d1-ab0a-b4c38d369c54";
@@ -355,6 +355,40 @@ test("daemon model wins conflicts except for the matching sub-provider prefix", 
   assert.equal(mergeAgentRoute(live, { ...runtime, provider: "other" }).model, "engine/old");
 });
 
+
+test("account tags stay distinct in provider labels, popovers, and compact pills", () => {
+  assert.equal(formatProviderLabel("Pool (GPT-6.3 Astra)"), "Pool");
+  assert.equal(formatProviderLabel("Antigravity (Sub)"), "Antigravity (Sub)");
+  assert.equal(formatProviderLabel("Better Paseo Antigravity (work)"), "Antigravity (work)");
+  assert.equal(formatProviderLabel("Codex (Sub)"), "Codex (Sub)");
+  assert.equal(formatProviderLabel("Claude (Work)"), "Claude (Work)");
+  assert.equal(formatProviderLabel("Antigravity (학정)"), "Antigravity (학정)");
+  assert.equal(compactPillLabel("Antigravity (Sub)", "Gemini 4 Neon"), "AG(Sub)·G4 Neon");
+  assert.equal(compactPillLabel("Antigravity (2)", "Gemini 4 Neon"), "AG(2)·G4 Neon");
+  assert.equal(compactPillLabel("Codex (2)", "GPT-6.3 Astra"), "Codex(2)·Astra");
+  assert.equal(compactPillLabel("Codex", "GPT-6.3 Astra"), "Codex · 6.3 Astra");
+  for (const label of ["AG(Sub)·G4 Neon", "Codex(2)·Astra"]) {
+    assert.ok(Array.from(label).length <= 17);
+  }
+
+  const accounts = [
+    CatalogProviderSchema.parse({ id: "codex", label: "Codex", status: "available",
+      models: [{ id: "gpt-6.3-astra", label: "GPT-6.3 Astra" }] }),
+    CatalogProviderSchema.parse({ id: "codex-2", label: "Codex", status: "available", baseProvider: "codex",
+      models: [{ id: "gpt-6.3-astra", label: "GPT-6.3 Astra" }] }),
+    CatalogProviderSchema.parse({ id: "better-paseo-antigravity-sub", label: "Antigravity (Sub)",
+      status: "available", baseProvider: "antigravity",
+      models: [{ id: "gemini-4-neon", label: "Gemini 4 Neon" }] }),
+  ];
+  assert.equal(activeModelDisplay({ providers: accounts, provider: "codex", model: "gpt-6.3-astra" }).combined,
+    "Codex · GPT-6.3 Astra");
+  assert.equal(activeModelDisplay({ providers: accounts, provider: "codex-2", model: "gpt-6.3-astra" }).combined,
+    "Codex (2) · GPT-6.3 Astra");
+  const sub = resolvePillPresentation({ ...base, providers: accounts,
+    provider: "better-paseo-antigravity-sub", model: "gemini-4-neon" });
+  assert.equal(sub.label, "AG(Sub)·G4 Neon");
+  assert.equal(sub.title, "Antigravity (Sub) · Gemini 4 Neon");
+});
 test("native Claude labels keep their name and complete version when space permits", () => {
   assert.equal(compactPillLabel("Claude Code", "Claude Sonnet 4.5 Thinking"), "Claude Sonnet 4.5");
   assert.equal(compactPillLabel("Anthropic", "Claude Opus 4.6 Thinking"), "Claude Opus 4.6");

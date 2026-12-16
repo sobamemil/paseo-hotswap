@@ -533,6 +533,7 @@ export function createRecoveryScheduler(options: RecoverySchedulerOptions): Reco
     if (!settings || !settings.enabled || !settings.usePaseoUsageApi) {
       return;
     }
+    const catalog = await buildCatalog(paseo, healthProber).catch(() => []);
     const seen = new Set<string>();
     for (const tier of settings.tiers) {
       for (const candidate of tier.candidates) {
@@ -545,7 +546,10 @@ export function createRecoveryScheduler(options: RecoverySchedulerOptions): Reco
           continue;
         }
         seen.add(key);
-        await usageReader.assess(paseo, candidate.provider, candidate.model, settings.minRemainingPct).catch(() => null);
+        await usageReader.assess(paseo, candidate.provider, candidate.model, settings.minRemainingPct, {
+          catalog,
+          providerInfo: catalog.find(entry => entry.id.toLowerCase() === candidate.provider.toLowerCase()),
+        }).catch(() => null);
       }
     }
   }

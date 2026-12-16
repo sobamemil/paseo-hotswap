@@ -169,6 +169,46 @@ test("OpenCode requires local execution evidence in both presets", () => {
   }
 });
 
+
+function derivedProvider(id: string, baseProvider: string, label: string, ...models: string[]) {
+  const entry = provider(id, ...models);
+  entry.baseProvider = baseProvider;
+  entry.label = label;
+  return entry;
+}
+
+test("derived accounts keep base provider cloud and local classification", () => {
+  const antigravity = suggestStarterTiers([
+    derivedProvider("better-paseo-antigravity-sub", "antigravity", "Antigravity (Sub)", "jan-v1", "qwen-3"),
+  ]);
+  assert.equal(antigravity.tiers.some(tier => tier.localOnly), false);
+  const opencodeLocal = suggestStarterTiers([
+    derivedProvider("opencode-2", "opencode", "OpenCode (Work)", "ollama/qwen-3"),
+  ]);
+  assert.equal(opencodeLocal.tiers[0].localOnly, true);
+  const opencodeCloud = suggestStarterTiers([
+    derivedProvider("opencode-2", "opencode", "OpenCode (Work)", "anthropic/claude-opus"),
+  ]);
+  assert.equal(opencodeCloud.tiers[0].id, "tier-flagship");
+  const opencodeGo = suggestStarterTiers([
+    derivedProvider("opencode-go-2", "opencode-go", "OpenCode Go (Work)", "ollama/qwen-3"),
+  ]);
+  assert.equal(opencodeGo.tiers.some(tier => tier.localOnly), false);
+});
+
+test("suggested tiers keep account pairs adjacent and expand the cap for backups", () => {
+  const input = [
+    derivedProvider("codex-2", "codex", "Codex (Work)", "gpt-6-astra"),
+    provider("codex", "gpt-6-astra"),
+    provider("p1", "opus-a"), provider("p2", "opus-b"), provider("p3", "opus-c"),
+    provider("p4", "opus-d"), provider("p5", "opus-e"), provider("p6", "opus-f"),
+    derivedProvider("claude-2", "claude-code", "Claude (Work)", "claude-opus"),
+  ];
+  const flagship = suggestStarterTiers(input).tiers[0];
+  assert.deepEqual(flagship.candidates.slice(0, 2).map(candidate => candidate.provider), ["codex", "codex-2"]);
+  assert.equal(flagship.candidates.length, 7);
+  assert.equal(flagship.candidates.some(candidate => candidate.provider === "claude-2"), false);
+});
 test("known cloud providers never enter localOnly even when model IDs start with local-looking words", () => {
   const knownCloud = [
     "openai", "anthropic", "claude-code", "codex", "google", "gemini", "gemini-cli",

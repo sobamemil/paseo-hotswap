@@ -155,6 +155,7 @@ async function assess(
     settings.usePaseoUsageApi
       ? usageReader.assess(paseo, provider, info?.id ?? model, settings.minRemainingPct, {
         forceRefresh, timeoutMs: ctx.usageDeadline === undefined ? undefined : Math.max(0, ctx.usageDeadline - Date.now()),
+        catalog, providerInfo: providerInfo(catalog, provider),
       }).catch(() => null)
       : null,
     healthProber.check(paseo, provider, info?.id ?? model, {

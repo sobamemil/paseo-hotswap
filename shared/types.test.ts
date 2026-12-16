@@ -31,6 +31,23 @@ test("only loopback HTTP health checks without credentials are valid", () => {
   assert.equal(RouteCandidateSchema.parse({ ...candidate, healthCheckUrl: " " }).healthCheckUrl, undefined);
 });
 
+
+test("catalog providers keep optional baseProvider and distinct account labels", () => {
+  const plain = CatalogProviderSchema.parse({ id: "codex", label: "Codex", status: "available" });
+  assert.equal("baseProvider" in plain, false);
+  const providers = [
+    plain,
+    CatalogProviderSchema.parse({ id: "codex-2", label: "Codex", status: "available", baseProvider: "codex",
+      models: [{ id: "gpt", label: "GPT" }] }),
+    CatalogProviderSchema.parse({ id: "better-paseo-antigravity-work", label: "Better Paseo Antigravity (work)",
+      status: "available", baseProvider: "antigravity", models: [{ id: "gemini", label: "Gemini" }] }),
+  ];
+  assert.equal(providers[1].baseProvider, "codex");
+  assert.equal(resolveFriendlyDisplay(providers, "codex-2", "gpt").combined, "Codex (2) · GPT");
+  assert.equal(resolveFriendlyDisplay(providers, "better-paseo-antigravity-work", "gemini").combined,
+    "Antigravity (work) · Gemini");
+  assert.equal(resolveFriendlyDisplay([plain], "codex", "gpt").providerLabel, "Codex");
+});
 test("friendly names resolve aliases without splitting provider-specific model IDs", () => {
   const providers = [CatalogProviderSchema.parse({ id: "cloud", label: "Cloud", status: "available",
     models: [{ id: "brand/large", label: "Large model", aliases: ["lg"] }] })];
