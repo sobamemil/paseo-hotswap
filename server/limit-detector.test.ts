@@ -43,9 +43,22 @@ test("overload toggle and cancellation are authoritative", () => {
 });
 
 test("context and length errors never penalize a healthy provider", () => {
-  for (const detail of ["context_length_exceeded", "context window", "prompt is too long",
-    "input is too long", "maximum context", "too many tokens"]) {
-    assert.equal(failed(detail, "429"), null);
+  for (const detail of [
+    "context_length_exceeded",
+    "context window",
+    "prompt is too long",
+    "input is too long",
+    "maximum context",
+    "too many tokens",
+    "request inline media budget exceeded: request media exceeds limit 25165824",
+    "inline_media_budget_exceeded",
+    "token budget exceeded",
+    "thinking budget exhausted",
+    "payload budget exceeded",
+    "time budget exceeded",
+  ]) {
+    assert.equal(failed(detail, "429"), null, detail);
+    assert.equal(completed({ type: "error", message: detail }), null, detail);
   }
 });
 
