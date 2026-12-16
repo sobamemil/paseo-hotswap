@@ -47,7 +47,7 @@ paseo plugin add git:sobamemil/paseo-hotswap
 
 ## Multi-account setup
 
-Give each account its own provider entry in `~/.paseo/config.json` and a distinct label such as `Codex (Work)`. HotSwap keeps the accounts separate in labels, usage checks, and suggested groups.
+Give each account its own provider entry in `~/.paseo/config.json` and a distinct label such as `Codex (Work)`. Starting in v0.5.0, HotSwap keeps the accounts separate in labels, usage checks, and suggested groups.
 
 For Codex or Claude, derive the second account with `extends` and point it at its own home directory:
 
