@@ -1,50 +1,61 @@
-![HotSwap overview](assets/promo/en/01-hero.png)
+<p align="center">
+  <img src="assets/promo/en/01-hero.png" alt="HotSwap: route from a capped account to the next available one" width="100%">
+</p>
 
-# HotSwap
+<h1 align="center">HotSwap</h1>
+<p align="center"><strong>When a model hits its limit, continue on a backup in Paseo and return when capacity recovers.</strong></p>
 
-HotSwap automatically switches your Paseo chat to the next backup model when the current one hits a limit or goes offline.
+<p align="center">
+  <img alt="HotSwap v0.6.3" src="https://img.shields.io/badge/HotSwap-v0.6.3-ffb533?style=flat-square">
+  <img alt="Paseo ≥ 0.20.3" src="https://img.shields.io/badge/Paseo-%E2%89%A5%200.20.3-30343d?style=flat-square">
+  <a href="LICENSE"><img alt="MIT" src="https://img.shields.io/badge/License-MIT-218566?style=flat-square"></a>
+</p>
 
-Order your models in a group such as **Flagship** (for example `Claude Opus 5.5`, `GPT-6.3 Astra`, `Gemini 4 Carbon`) or **Local** (`Qwen4-35B-A3B` on Ollama). HotSwap checks that order whenever a chat, profile, or schedule uses a model in the group. Pre-flight routing and models with Paseo usage telemetry or local HTTP health checks require zero model calls. For models without usage telemetry or a local health URL, HotSwap can send a minimal read-only availability ping before mid-turn handoff or automatic return so exhausted backups are skipped instead of bouncing between failed chats.
+<p align="center"><a href="README.md">English</a> | <a href="README.ko.md">한국어</a></p>
 
-## Gallery
+## Quick start
 
-![Live model pill, popover, and timeline divider](assets/promo/en/02-live-pill.png)
-*Live active-model pill with rotating running ring, full route popover, and single-line timeline switch divider.*
-
-![Live dashboard, quota windows, and dry-run test](assets/promo/en/03-dashboard.png)
-*Per-window quota visibility (`5h` and `wk`), automatic retry countdowns vs manual pauses, and zero-quota route testing.*
-
-![Redesigned 2-row settings and one-click auto-detect](assets/promo/en/04-settings.png)
-*One-click grouping By tier or By role, spacious 2-row model cards with inline ⓘ tips, and strict Local only controls.*
-
-![Automatic return on reset, permission parity, and subagent relay](assets/promo/en/05-failback.png)
-*Automatic return after quota reset, strict read-only permission parity, and single-delivery subagent result relay.*
-
-## What it does
-
-- **Automatic return with live check & safe resume**: Rechecks higher-priority models for chats HotSwap previously switched (using Paseo usage data, or a short read-only background ping with escalating retry backoff when usage data is unavailable). After the current turn finishes, it opens a continuation on the best available model, automatically resumes recently active unfinished work (within 30 minutes, capped at 1 per user turn and 3 total), and leaves completed or waiting-for-user chats idle. Enabled by default and toggleable via **Return to higher-priority models**.
-- **Direct continuation open, auto-follow & safe archiving**: **Open continuation** jumps straight to the replacement chat in one tap, and actively viewed chats follow handoffs and auto-resumed returns automatically. **Archive interrupted chats after handoff** (`archiveSupersededSession`, enabled by default) safely archives the superseded failed chat when idle with no active subagents or background work.
-- **Image attachment forwarding**: Carries up to 4 recent validated user images (`png`, `jpeg`, `webp`, `gif`, max 5 MiB each, 10 MiB total) across mid-turn handoff and auto-resumed return, retrying once without images if a text-only model rejects them.
-- **Active model pill & route popover**: Shows the active provider and model above the composer (up to 17 characters) with a rotating ring while running. Hover for the full name or click to inspect the route, retry timers, **Resume**, and **Open dashboard**. Switch and cooldown notices remain visible even if you hide the normal pill.
-- **Single-line timeline divider**: Displays the group, event, route, and **Open continuation** action on one compact line, with a short reason underneath when available.
-- **Pre-flight skipping & pre-verified mid-turn handoff**: Checks manual pauses, Paseo usage data, and optional local server probes before starting, using background cache warming with a 1.5s normal budget (6s hard deadline on cooled-down routes). When an entire tier is exhausted, `onAllExhausted: "refuse"` refuses creation with the earliest reset time and records `preflight_refused`. On quota, rate, monthly limit, HTTP 402 billing/balance exhaustion, catalog failure, or overload errors mid-turn (scoped to error and billing context to avoid false positives on prose or `file:line:col` paths), HotSwap verifies unmonitored backup candidates with a short background ping before switching and steps forward (`1 -> 2 -> 3`, default max 3, up to 5) without looping back.
-- **Live dashboard & dry-run test**: Compare per-window remaining quota (`5h 86% · wk 72%`), separate automatic waits (`Retry in ...`) from manual pauses, control any model in one tap, and test fallback routes without spending quota.
-- **Usage refresh & automatic recovery**: **Refresh usage** on each group and **Refresh all usage** at the top re-read live quota and lift automatic cooldowns that have already recovered (early resets or paybacks). The same check runs every 4 minutes for cooled-down models with Paseo usage data, so no manual **Resume** is needed for automatic limits (only manual pauses keep one). Models without usage data are never pinged in the background, a failed usage read never counts as recovery, and local servers with a health check URL use only that free check. Mid-turn handoff also forces a fresh usage read just before choosing the backup.
-- **Subagent result relay**: Queues a handed-off subagent's terminal result back to its parent without interrupting active turns. Keeps the original subagent ID across switches, follows the parent's own handoff, attempts delivery once, masks common secrets, and caps text at 8 KB without splitting UTF-8 characters.
-
-## Install
-
-Requires Paseo 0.20.3 or later with at least one configured provider.
+Requires **Paseo 0.20.3+** and a configured provider. Set up at least two usable model or account entries for a fallback.
 
 ```sh
 paseo plugin add git:sobamemil/paseo-hotswap
 ```
 
-## Quick start
+1. In **Settings → HotSwap**, group models **By tier**, **By role**, or **Add group** manually. HotSwap starts with no groups.
+2. Put your backups in priority order. Changes **auto-save in v0.6.2**. Group name and description changes wait 400 ms after typing. If saving fails, check the error, then use **Retry save** when available or **Reload settings** to load the stored values.
+3. Open **HotSwap → Test** in the sidebar. Select a model in the group to preview its route without starting a model turn. Try pausing the first choice, test again, then resume it.
 
-1. Open **Settings → HotSwap** and group models **By tier** (`Flagship / Fast / Local`) or **By role** (`Orchestrator / Worker / Reviewer / Local`), or create a group manually. Review the detected list, especially local models behind custom providers.
-2. Order backup models top to bottom, expand **Group options** for a fallback group or **Local only** if needed, and save.
-3. Open **HotSwap** in the sidebar to check live health, pause or resume models, or verify routes in the **Test** tab.
+## How switching works
+
+```mermaid
+flowchart TD
+    A["Start a chat"] --> B{"Requested model available?"}
+    B -->|Yes| C["Use requested model"]
+    B -->|No| D["Check backups in order"]
+    D -->|Compatible backup| E["Start on backup"]
+    D -->|None| F["Apply group policy"]
+    C -->|Limit during turn| G{"Eligible backup verified?"}
+    E -->|Limit during turn| G
+    G -->|Yes| H["Open a continuation chat"]
+    G -->|No| I["Report no available backup"]
+    H --> J["Check higher-priority models"]
+    E --> J
+    J -->|Recovered and turn finished| K["Return in a new continuation"]
+```
+
+A healthy requested model stays selected. If all options are exhausted before a chat starts, **Group options** lets you keep the original model, block creation or try another group. A mid-turn handoff creates a **new chat in the same workspace**, not a live model swap in the old chat.
+
+## Gallery
+
+Illustrated examples with sample models, accounts and usage. Open any image for the full view.
+
+| [![See which model took over](assets/promo/en/02-live-pill.png)](assets/promo/en/02-live-pill.png) | [![Refresh usage across accounts](assets/promo/en/03-dashboard.png)](assets/promo/en/03-dashboard.png) |
+| :--- | :--- |
+| See which model took over | Refresh usage across accounts |
+
+| [![Reorder models with auto-save](assets/promo/en/04-settings.png)](assets/promo/en/04-settings.png) | [![Return in read-only mode](assets/promo/en/05-failback.png)](assets/promo/en/05-failback.png) |
+| :--- | :--- |
+| Reorder models with auto-save | Return in read-only mode |
 
 ## Multi-account setup
 
@@ -71,27 +82,31 @@ For Codex or Claude, derive the second account with `extends` and point it at it
 
 For Antigravity, name the custom provider `better-paseo-antigravity-<name>` without `extends`, for example `better-paseo-antigravity-work` with the label `Antigravity (Work)`. That naming alone does not isolate credentials. The wrapper behind the provider must use its own OS keychain entry or profile so the second account does not reuse the first account sign-in.
 
-Then stack the accounts in one HotSwap tier in order, for example Account 1 → Account 2 → another provider. When Account 1 reaches its limit, HotSwap tries Account 2 next and returns to Account 1 after its quota resets.
+Then stack the accounts in one HotSwap tier in order, for example Account 1 → Account 2 → another provider. When Account 1 reaches its limit, HotSwap tries Account 2 next and can return to Account 1 after recovery if automatic return is enabled.
 
 ## Good to know
 
-- **Continuation chats**: Handoff starts a new chat in the same workspace with the original title, system prompt, up to 16 KB of redacted recent context inline, and up to 4 recent validated user images (5 MiB each, 10 MiB total). Longer chats write a `0600` overflow Markdown file (up to 100 KB) that is pruned after 48 hours.
-- **Permission parity**: Uses the provider's mode catalog to keep read-only chats read-only. Automatic mode selection stays within the source mode's permission rank (`rank <= limit`) and skips candidates that only offer broader permissions or unattended execution, as well as unconfirmed targets for explicit safe (`default`) requests. Configured backup `modeId` overrides also stay within `rank <= limit`, with one narrow exception: when a writable session is already running in its source provider's highest catalog-confirmed mode (for example OpenCode `build`, which has no separate unattended mode), HotSwap honors a valid, catalog-confirmed `modeId` that you explicitly configured on the backup candidate (such as Claude `bypassPermissions` or Codex `full-access`). The original permission ceiling is carried across multi-hop switches and automatic return, so read-only, safe (`default`), explicitly non-unattended, and restricted edit modes on providers that offer higher modes never escalate.
-- **Subagents & background agents**: Pre-flight switching runs automatically for all agents. Mid-turn handoff for subagents and background agents stays off by default and can be enabled in **Settings → HotSwap**.
-- **Local-only groups & loopback probes**: **Local only** blocks fallback to other groups (put only local models inside, as HotSwap does not check where each model runs). Optional local health check URLs only allow loopback HTTP addresses (`http://127.0.0.1`, `http://localhost`, `http://[::1]`).
-- **Privacy, billing & automatic return**: Mid-turn handoff sends redacted recent context, validated recent user image attachments from `$PASEO_HOME/uploads` or `$PASEO_HOME/paseo-attachments`, and the original system prompt to the replacement provider under normal billing. Common keys, tokens, and URIs are masked, though redaction cannot guarantee removing every secret. Automatic return (`autoFailbackEnabled`, enabled by default) can also write `0600` context files under `$PASEO_HOME/plugin-data/hotswap/handoffs` (pruned after 48 hours) and send redacted context, the original system prompt, and (when auto-resuming interrupted work) recent user images to the recovered higher-priority provider. For models without Paseo usage data or a local health URL, mid-turn handoff and automatic return can also run a short read-only background availability ping (`Reply with OK.`, immediately archived) under normal provider billing. To keep context and images strictly on the original provider and disable background availability pings, turn off both mid-turn handoff and automatic return in **Settings → HotSwap**.
+### Quotas and recovery
 
-## Documentation
+- **Refresh usage** checks one group. **Refresh all usage** checks every group. Since v0.6.0 an automatic recheck runs every **4 minutes** for cooling models when Paseo usage checks are on. It does not make model calls. An unsuccessful usage read is not proof of recovery, and manual pauses stay in effect.
+- **Automatic return** is on by default for switched chats. After the current turn ends, recent unfinished work may resume automatically (within 30 minutes, once per user turn, three times total). Older, completed or waiting-for-user chats open idle.
 
-- [English overview](OVERVIEW.md)
-- [한국어 설명](OVERVIEW.ko.md)
+### Permissions and data
+
+- **Permission parity**: Since v0.6.1, switches and returns carry a permission ceiling. Read-only sessions need a confirmed read-only target. A valid, explicitly configured backup `modeId` such as `bypassPermissions` or `full-access` can exceed the source rank only from a catalog-confirmed top writable mode such as OpenCode `build`. Inherited ceilings and an explicit non-unattended restriction still apply.
+- **Local only** blocks fallback to other groups. It does not verify where a model runs. Include only local models in that group.
+- **Context and costs**: A continuation can send the original system prompt, partially redacted recent history and up to four recent images to a different provider. Redaction is not a privacy guarantee. A manual usage refresh, mid-turn handoff or automatic return may use a billable availability check for models without telemetry or a local health URL. [Data and billing details](OVERVIEW.md#data-and-billing).
+
+### Agents and notifications
+
+- See the active model above the composer. Open the pill to inspect the route, or use **Open continuation** in the timeline.
+- Subagent and background handoffs are off by default. If enabled, a handed-off subagent can relay its final result back to the parent without interrupting an active turn.
+
+[Full guide](OVERVIEW.md) · [한국어 가이드](OVERVIEW.ko.md) · [MIT license](LICENSE)
 
 ## Local development
 
 ```sh
-npm install && npm run check
+npm install
+npm run check
 ```
-
-## License
-
-[MIT](LICENSE)
