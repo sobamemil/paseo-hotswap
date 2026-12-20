@@ -515,3 +515,14 @@ test("stripUndefinedForJson makes edited candidates valid for Paseo z.json() set
   assert.equal(cleaned.tiers[0].candidates[0].thinkingOptionId, "medium");
   assert.equal("healthCheckUrl" in cleaned.tiers[0].candidates[0], false);
 });
+
+test("SettingsScreen duplicate check only blocks identical provider, model, and modeId within the same tier", async () => {
+  const ast = await screen("SettingsScreen");
+  const editor = ast.statements.filter(ts.isFunctionDeclaration).find(fn => fn.name?.text === "CandidateEditor");
+  assert.ok(editor);
+  const body = editor.getText(ast);
+  assert.match(body, /tier\.candidates\.some\(/);
+  assert.match(body, /canonicalModelKey\(providers,\s*c\.provider,\s*c\.model\)\s*===\s*selectedKey/);
+  assert.match(body, /c\.modeId/);
+  assert.match(body, /normalized\.modeId/);
+});

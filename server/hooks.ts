@@ -116,6 +116,8 @@ export async function decidePreflight(
     if (!model) return;
     const routeRequest: RouteRequest = {
       provider, model, cwd, modeId: config.modeId, thinkingOptionId: config.thinkingOptionId,
+      ...(config.tierId ? { tierId: config.tierId } : {}),
+      ...(config.maxModeRank !== undefined ? { maxModeRank: config.maxModeRank } : {}),
     };
     const decision = await evaluateRoute({
       request: routeRequest,
@@ -125,7 +127,11 @@ export async function decidePreflight(
     });
     return { decision, fromKey: candidateKey(provider, model),
       modeCeiling: sourceModeCeiling(routeRequest, catalog),
-      originalTier: findTierForRequest(settings.tiers, provider, model, catalog) };
+      originalTier: findTierForRequest(settings.tiers, provider, model, catalog, {
+        modeId: routeRequest.modeId,
+        tierId: routeRequest.tierId,
+        maxModeRank: routeRequest.maxModeRank,
+      }) };
   };
 
   let timer: ReturnType<typeof setTimeout> | undefined;
@@ -178,7 +184,14 @@ export function registerHooks(
     }
     if (request.metadata?.[NS + "pinned"] === true) return cached;
     try {
-      const result = await decidePreflight(services, paseo, request.config, () => disposed || signal.aborted);
+      const rawTierId = request.metadata?.[NS + "tierId"];
+      const explicitTierId = typeof rawTierId === "string" && rawTierId.trim() ? rawTierId.trim() : undefined;
+      const result = await decidePreflight(
+        services,
+        paseo,
+        explicitTierId ? { ...request.config, tierId: explicitTierId } : request.config,
+        () => disposed || signal.aborted,
+      );
       if (disposed || signal.aborted) return;
       if (!result) return cached;
       const { fromKey, decision } = result;

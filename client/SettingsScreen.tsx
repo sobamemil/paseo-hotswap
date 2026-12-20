@@ -120,8 +120,10 @@ function CandidateEditor({ colors, tier, providers, current, close, apply }: {
   const normalized = normalizeChoice(choice);
   const display = resolveFriendlyDisplay(providers, normalized.provider, normalized.model);
   const selectedKey = canonicalModelKey(providers, normalized.provider, normalized.model);
+  const selectedMode = normalized.modeId?.trim().toLowerCase() ?? "";
   const duplicate = tier.candidates.some(c => c.id !== current?.id &&
-    canonicalModelKey(providers, c.provider, c.model) === selectedKey);
+    canonicalModelKey(providers, c.provider, c.model) === selectedKey &&
+    (c.modeId?.trim().toLowerCase() ?? "") === selectedMode);
   return (
     <Modal title={t(current ? "model.edit" : "model.add") + " · " + tier.name} open onOpenChange={open => { if (!open) close(); }}>
       <Modal.Content>
@@ -612,15 +614,19 @@ export function RouterSettingsScreen({ host, layout, theme, openScreen }: Settin
                       </View>
                     )}
 
-                    {candidates.map((candidate, index) => (
-                      <SettingsModelRow key={candidate.id} candidate={candidate} index={index} count={candidates.length}
-                        colors={colors} providers={providers} compact={layout.compact} disabled={busy}
-                        health={healthByKey.get(candidateKey(candidate.provider, candidate.model))}
-                        onMove={delta => changeCandidates(move(candidates, index, index + delta))}
-                        onEdit={() => setDialog({ kind: "candidate", tier: tier.id, candidate: candidate.id })}
-                        onToggle={enabled => changeCandidates(candidates.map(c => c.id === candidate.id ? { ...c, enabled } : c))}
-                        onRemove={() => changeCandidates(candidates.filter(c => c.id !== candidate.id))} />
-                    ))}
+                    {candidates.map((candidate, index) => {
+                      const key = candidateKey(candidate.provider, candidate.model);
+                      const candidateHealth = health?.[index]?.key === key ? health[index] : healthByKey.get(key);
+                      return (
+                        <SettingsModelRow key={candidate.id} candidate={candidate} index={index} count={candidates.length}
+                          colors={colors} providers={providers} compact={layout.compact} disabled={busy}
+                          health={candidateHealth}
+                          onMove={delta => changeCandidates(move(candidates, index, index + delta))}
+                          onEdit={() => setDialog({ kind: "candidate", tier: tier.id, candidate: candidate.id })}
+                          onToggle={enabled => changeCandidates(candidates.map(c => c.id === candidate.id ? { ...c, enabled } : c))}
+                          onRemove={() => changeCandidates(candidates.filter(c => c.id !== candidate.id))} />
+                      );
+                    })}
 
                     <View style={{
                       paddingHorizontal: 10, paddingVertical: 5, borderTopWidth: 1, borderTopColor: colors.border,

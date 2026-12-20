@@ -950,3 +950,182 @@ test("source tier beats broad names, rank-4 isUnattended:false stays blocked, em
     undefined,
   );
 });
+
+test("same provider and model across multiple tiers resolves by explicit tierId, exact modeId, permission class, and fallback", async () => {
+  const multiCatalog: CatalogProvider[] = [
+    CatalogProviderSchema.parse({
+      id: "opencode", label: "OpenCode", status: "available",
+      modes: [
+        { id: "build", label: "Build", permissionTier: "moderate" },
+        { id: "plan", label: "Plan", permissionTier: "planning" },
+      ],
+      models: [
+        { id: "aistudio2api/gemini-4-neon", label: "Gemini 4 Neon" },
+        { id: "aistudio2api/gemini-4-review", label: "Gemini 4 Review" },
+      ],
+    }),
+    CatalogProviderSchema.parse({
+      id: "claude", label: "Claude", status: "available",
+      modes: [
+        { id: "plan", label: "Plan Mode", permissionTier: "planning" },
+        { id: "default", label: "Default", permissionTier: "safe" },
+        { id: "acceptEdits", label: "Accept File Edits", permissionTier: "moderate" },
+        { id: "bypassPermissions", label: "Bypass", permissionTier: "dangerous", isUnattended: true },
+      ],
+      models: [{ id: "claude-opus-5-5", label: "Claude Opus 5.5" }],
+    }),
+    CatalogProviderSchema.parse({
+      id: "codex", label: "Codex", status: "available",
+      modes: [
+        { id: "plan", label: "Plan", permissionTier: "planning" },
+        { id: "auto", label: "Auto", permissionTier: "moderate" },
+        { id: "full-access", label: "Full Access", permissionTier: "dangerous", isUnattended: true },
+      ],
+      models: [{ id: "gpt-6.3-astra", label: "GPT-6.3 Astra" }],
+    }),
+  ];
+
+  const tierOrchestrator = ModelTierSchema.parse({
+    id: "tier-orchestrator", name: "Orchestrator",
+    candidates: [
+      { id: "orch-gemini", provider: "opencode", model: "aistudio2api/gemini-4-neon", modeId: "build", enabled: true },
+      { id: "orch-claude", provider: "claude", model: "claude-opus-5-5", modeId: "bypassPermissions", enabled: true },
+    ],
+  });
+  const tierReviewer = ModelTierSchema.parse({
+    id: "tier-reviewer", name: "Reviewer",
+    candidates: [
+      { id: "rev-claude", provider: "claude", model: "claude-opus-5-5", modeId: "plan", enabled: true },
+      { id: "rev-codex", provider: "codex", model: "gpt-6.3-astra", modeId: "plan", enabled: true },
+    ],
+  });
+  const tiers = [tierOrchestrator, tierReviewer];
+
+  // Exact (provider, model, modeId) resolution when tier-orchestrator comes first.
+  assert.equal(
+    findTierForRequest(tiers, "claude", "claude-opus-5-5", multiCatalog, { modeId: "plan" })?.id,
+    "tier-reviewer",
+  );
+  assert.equal(
+    findTierForRequest(tiers, "claude", "claude-opus-5-5", multiCatalog, { modeId: "bypassPermissions" })?.id,
+    "tier-orchestrator",
+  );
+
+  // Explicit tierId overrides modeId.
+  assert.equal(
+    findTierForRequest(tiers, "claude", "claude-opus-5-5", multiCatalog, { modeId: "plan", tierId: "tier-orchestrator" })?.id,
+    "tier-orchestrator",
+  );
+  assert.equal(
+    findTierForRequest(tiers, "claude", "claude-opus-5-5", multiCatalog, { modeId: "bypassPermissions", tierId: "tier-reviewer" })?.id,
+    "tier-reviewer",
+  );
+
+  // Permission class fallback (read-only vs writable) works regardless of tier ordering.
+  assert.equal(
+    findTierForRequest(tiers, "claude", "claude-opus-5-5", multiCatalog, { modeId: "reviewer" })?.id,
+    "tier-reviewer",
+  );
+  assert.equal(
+    findTierForRequest([tierReviewer, tierOrchestrator], "claude", "claude-opus-5-5", multiCatalog, { modeId: "acceptEdits" })?.id,
+    "tier-orchestrator",
+  );
+
+  // Ambiguous request without tierId or modeId preserves first matching tier fallback.
+  assert.equal(
+    findTierForRequest(tiers, "claude", "claude-opus-5-5", multiCatalog)?.id,
+    "tier-orchestrator",
+  );
+
+  // Healthy Reviewer-Claude (plan) keeps claude-opus-5-5 in tier-reviewer instead of being hijacked.
+  const baseCtx = {
+    catalog: multiCatalog,
+    settings: RouterSettingsSchema.parse({ tiers }),
+    store: { isCoolingDown: () => null },
+    usageReader: { assess: async () => ({ exhausted: false, remainingPct: 80, resetsAt: null, detail: "ok" }) },
+    healthProber: { check: async () => ({ healthy: true, status: "healthy" as const, detail: "OK" }) },
+    paseo: {} as PaseoApi,
+  };
+  const reviewerKeep = await evaluateRoute({
+    ...baseCtx,
+    request: { provider: "claude", model: "claude-opus-5-5", modeId: "plan" },
+  });
+  assert.equal(reviewerKeep.action, "keep");
+  assert.equal(reviewerKeep.tier?.id, "tier-reviewer");
+  assert.deepEqual(reviewerKeep.target, {
+    provider: "claude", model: "claude-opus-5-5", modeId: "plan", thinkingOptionId: undefined,
+  });
+
+  // Healthy Orchestrator-Claude (bypassPermissions) stays in tier-orchestrator.
+  const orchKeep = await evaluateRoute({
+    ...baseCtx,
+    request: { provider: "claude", model: "claude-opus-5-5", modeId: "bypassPermissions" },
+  });
+  assert.equal(orchKeep.action, "keep");
+  assert.equal(orchKeep.tier?.id, "tier-orchestrator");
+
+  // Shared cooldown on claude::claude-opus-5-5 reroutes plan inside tier-reviewer and bypassPermissions inside tier-orchestrator.
+  const sharedCooldownStore = {
+    isCoolingDown: (provider: string, model: string) =>
+      provider === "claude" && model === "claude-opus-5-5"
+        ? {
+          key: "claude::claude-opus-5-5", provider, model, reason: "rate_limit" as const, detail: "429",
+          createdAt: "2026-12-20T00:00:00Z", expiresAt: "2026-12-20T01:00:00Z", resetKnown: true,
+        }
+        : null,
+  };
+  const reviewerFallback = await evaluateRoute({
+    ...baseCtx,
+    store: sharedCooldownStore,
+    request: { provider: "claude", model: "claude-opus-5-5", modeId: "plan" },
+  });
+  assert.equal(reviewerFallback.action, "reroute");
+  assert.equal(reviewerFallback.tier?.id, "tier-reviewer");
+  assert.equal(reviewerFallback.target?.provider, "codex");
+  assert.equal(reviewerFallback.target?.model, "gpt-6.3-astra");
+  assert.equal(reviewerFallback.target?.modeId, "plan");
+
+  const orchFallback = await evaluateRoute({
+    ...baseCtx,
+    store: sharedCooldownStore,
+    request: { provider: "claude", model: "claude-opus-5-5", modeId: "bypassPermissions" },
+  });
+  assert.equal(orchFallback.action, "reroute");
+  assert.equal(orchFallback.tier?.id, "tier-orchestrator");
+  assert.equal(orchFallback.target?.provider, "opencode");
+  assert.equal(orchFallback.target?.model, "aistudio2api/gemini-4-neon");
+  assert.equal(orchFallback.target?.modeId, "build");
+
+  // Explicit tierId override in evaluateRoute reroutes inside the specified tier even when cooling down.
+  const explicitOverride = await evaluateRoute({
+    ...baseCtx,
+    store: sharedCooldownStore,
+    request: { provider: "claude", model: "claude-opus-5-5", modeId: "plan", tierId: "tier-orchestrator" },
+  });
+  assert.equal(explicitOverride.action, "reroute");
+  assert.equal(explicitOverride.tier?.id, "tier-orchestrator");
+  assert.equal(explicitOverride.target?.provider, "opencode");
+  assert.equal(explicitOverride.target?.model, "aistudio2api/gemini-4-neon");
+  assert.equal(explicitOverride.target?.modeId, "plan");
+
+  // Mode-aware preferred selection inside a single tier picks the matching mode candidate's health endpoint.
+  const dualModeTier = ModelTierSchema.parse({
+    id: "tier-dual", name: "Dual Mode",
+    candidates: [
+      { id: "c-write", provider: "claude", model: "claude-opus-5-5", modeId: "bypassPermissions", healthCheckUrl: "http://127.0.0.1:9001/write", enabled: true },
+      { id: "c-plan", provider: "claude", model: "claude-opus-5-5", modeId: "plan", healthCheckUrl: "http://127.0.0.1:9002/plan", enabled: true },
+    ],
+  });
+  const checkedUrls: (string | undefined)[] = [];
+  const dualDecision = await evaluateRoute({
+    ...baseCtx,
+    settings: RouterSettingsSchema.parse({ tiers: [dualModeTier] }),
+    request: { provider: "claude", model: "claude-opus-5-5", modeId: "plan" },
+    healthProber: { check: async (_paseo, _provider, _model, opts) => {
+      checkedUrls.push(opts?.healthCheckUrl);
+      return { healthy: true, status: "healthy", detail: "OK" };
+    } },
+  });
+  assert.equal(dualDecision.action, "keep");
+  assert.deepEqual(checkedUrls, ["http://127.0.0.1:9002/plan"]);
+});

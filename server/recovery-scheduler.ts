@@ -17,8 +17,8 @@ import { computeCooldownExpiry, type LimitDetection } from "./limit-detector";
 import { createRecoveryProber, type RecoveryProber } from "./recovery-probe";
 import { refreshUsage } from "./usage-refresh";
 import {
-  assessCandidateHealth, readInheritedModeCeiling, requiresTargetMode,
-  resolveTargetMode, resolveTargetThinking, sourceModeCeiling, type RouteRequest,
+  assessCandidateHealth, findCandidateIndexInTier, findTierForRequest, readInheritedModeCeiling,
+  requiresTargetMode, resolveTargetMode, resolveTargetThinking, sourceModeCeiling, type RouteRequest,
 } from "./router-engine";
 import type { UsageResetObservation } from "./usage-reader";
 
@@ -646,6 +646,7 @@ export function createRecoveryScheduler(options: RecoverySchedulerOptions): Reco
       modeId: snapshot.currentModeId ?? undefined,
       thinkingOptionId: snapshot.thinkingOptionId ?? undefined,
       cwd: snapshot.cwd,
+      tierId: tier.id,
       ...(inheritedModeCeiling !== undefined ? { maxModeRank: inheritedModeCeiling } : {}),
     };
     const nextModeCeiling = sourceModeCeiling(request, catalog);
@@ -759,9 +760,13 @@ export function createRecoveryScheduler(options: RecoverySchedulerOptions): Reco
         return false;
       }
       const currentCanonical = canonicalModelKey(catalog, currentProvider, currentModel);
-      const directIndex = tier.candidates.findIndex(
-        candidate => canonicalModelKey(catalog, candidate.provider, candidate.model) === currentCanonical,
+      const inheritedModeCeiling = readInheritedModeCeiling(
+        snapshot.metadata, { provider: currentProvider, modeId: snapshot.currentModeId ?? undefined }, catalog,
       );
+      const directIndex = findCandidateIndexInTier(tier, currentProvider, currentModel, catalog, {
+        modeId: snapshot.currentModeId ?? undefined,
+        maxModeRank: inheritedModeCeiling,
+      });
       const effectiveIndex = directIndex >= 0
         ? directIndex
         : (snapshot.metadata?.[NS + "tierId"] === tier.id &&
@@ -1128,13 +1133,23 @@ export function createRecoveryScheduler(options: RecoverySchedulerOptions): Reco
           const currentCanonical = canonicalModelKey(catalog, candidate.provider, model);
           const meta = candidate.metadata ?? {};
           const explicitTierId = nonemptyString(meta[NS + "tierId"]);
+          const inheritedModeCeiling = readInheritedModeCeiling(
+            meta, { provider: candidate.provider, modeId: candidate.currentModeId ?? undefined }, catalog,
+          );
+          const inferredTierId = explicitTierId ?? findTierForRequest(
+            settings.tiers, candidate.provider, model, catalog, {
+              modeId: candidate.currentModeId ?? undefined,
+              maxModeRank: inheritedModeCeiling,
+            },
+          )?.id;
           for (const [tierId, recoveredIndex] of tierMin) {
-            if (explicitTierId && explicitTierId !== tierId) continue;
+            if (inferredTierId && inferredTierId !== tierId) continue;
             const tier = settings.tiers.find(item => item.id === tierId);
             if (!tier) continue;
-            const directIndex = tier.candidates.findIndex(
-              item => canonicalModelKey(catalog, item.provider, item.model) === currentCanonical,
-            );
+            const directIndex = findCandidateIndexInTier(tier, candidate.provider, model, catalog, {
+              modeId: candidate.currentModeId ?? undefined,
+              maxModeRank: inheritedModeCeiling,
+            });
             const currentIndex = directIndex >= 0
               ? directIndex
               : (explicitTierId === tier.id && isModelInFallbackChain(settings.tiers, tier, currentCanonical, catalog)
@@ -1275,6 +1290,15 @@ export function createRecoveryScheduler(options: RecoverySchedulerOptions): Reco
         const currentCanonical = canonicalModelKey(catalog, currentProvider, currentModel);
         const metadata = snapshot.metadata ?? {};
         const explicitTierId = nonemptyString(metadata[NS + "tierId"]);
+        const inheritedModeCeiling = readInheritedModeCeiling(
+          metadata, { provider: currentProvider, modeId: snapshot.currentModeId ?? undefined }, catalog,
+        );
+        const inferredTierId = explicitTierId ?? findTierForRequest(
+          settings.tiers, currentProvider, currentModel, catalog, {
+            modeId: snapshot.currentModeId ?? undefined,
+            maxModeRank: inheritedModeCeiling,
+          },
+        )?.id;
         const currentTierRecoveries = activeTierMinRecoveries();
         if (currentTierRecoveries.size === 0) {
           break;
@@ -1284,16 +1308,17 @@ export function createRecoveryScheduler(options: RecoverySchedulerOptions): Reco
         let resetKey: string | undefined;
         let matchedEntries: TrackedReset[] | undefined;
         for (const [tierId, { index: recoveredIndex, entries }] of currentTierRecoveries) {
-          if (explicitTierId && explicitTierId !== tierId) {
+          if (inferredTierId && inferredTierId !== tierId) {
             continue;
           }
           const tier = settings.tiers.find(item => item.id === tierId);
           if (!tier) {
             continue;
           }
-          const directIndex = tier.candidates.findIndex(
-            candidate => canonicalModelKey(catalog, candidate.provider, candidate.model) === currentCanonical,
-          );
+          const directIndex = findCandidateIndexInTier(tier, currentProvider, currentModel, catalog, {
+            modeId: snapshot.currentModeId ?? undefined,
+            maxModeRank: inheritedModeCeiling,
+          });
           const currentIndex = directIndex >= 0
             ? directIndex
             : (explicitTierId === tier.id && isModelInFallbackChain(settings.tiers, tier, currentCanonical, catalog)

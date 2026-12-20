@@ -1172,3 +1172,79 @@ test("failback from OpenCode build honors origin ceiling and fails closed on res
     assert.equal(f.created[0].metadata?.[NS + "routedModeId"], scenario.expectedMode, scenario.name);
   }
 });
+
+test("recovery does not hijack a legacy plan-mode Reviewer-Claude chat when tier-orchestrator primary recovers", async t => {
+  const f = await fixture(t);
+  f.settings.tiers = [
+    {
+      id: "tier-orchestrator", name: "Orchestrator", localOnly: false, onAllExhausted: "keep_original", fallbackTierId: null,
+      candidates: [
+        { id: "orch-gemini", provider: "opencode", model: "aistudio2api/gemini-4-neon", modeId: "build", enabled: true },
+        { id: "orch-claude", provider: "claude", model: "claude-opus-5-5", modeId: "bypassPermissions", enabled: true },
+      ],
+    },
+    {
+      id: "tier-reviewer", name: "Reviewer", localOnly: false, onAllExhausted: "keep_original", fallbackTierId: null,
+      candidates: [
+        { id: "rev-claude", provider: "claude", model: "claude-opus-5-5", modeId: "plan", enabled: true },
+        { id: "rev-codex", provider: "codex", model: "gpt-6.3-astra", modeId: "plan", enabled: true },
+      ],
+    },
+  ];
+  f.catalog.splice(0, f.catalog.length,
+    CatalogProviderSchema.parse({
+      id: "opencode", label: "OpenCode", status: "available",
+      models: [{ id: "aistudio2api/gemini-4-neon", label: "Gemini 4 Neon" }],
+      modes: [
+        { id: "build", label: "Build", permissionTier: "moderate" },
+        { id: "plan", label: "Plan", permissionTier: "planning" },
+      ],
+    }),
+    CatalogProviderSchema.parse({
+      id: "claude", label: "Claude", status: "available",
+      models: [{ id: "claude-opus-5-5", label: "Claude Opus 5.5" }],
+      modes: [
+        { id: "plan", label: "Plan", permissionTier: "planning" },
+        { id: "bypassPermissions", label: "Bypass", permissionTier: "dangerous", isUnattended: true },
+      ],
+    }),
+    CatalogProviderSchema.parse({
+      id: "codex", label: "Codex", status: "available",
+      models: [{ id: "gpt-6.3-astra", label: "GPT-6.3 Astra" }],
+      modes: [{ id: "plan", label: "Plan", permissionTier: "planning" }],
+    }),
+  );
+
+  // Legacy routed Reviewer-Claude chat without hotswap.tierId must stay in tier-reviewer.
+  f.snapshot.provider = "claude";
+  f.snapshot.model = "claude-opus-5-5";
+  f.snapshot.currentModeId = "plan";
+  f.snapshot.metadata = { [NS + "routedFrom"]: "codex::gpt-6.3-astra" };
+  await f.store.setCooldown({
+    provider: "opencode", model: "aistudio2api/gemini-4-neon", reason: "rate_limit", detail: "429",
+    now: new Date(f.clock.now), expiresAt: new Date(f.resetAt), resetKnown: true,
+  });
+  await f.fire();
+  assert.equal(f.created.length, 0);
+
+  // When shared claude/claude-opus-5-5 recovers, a tier-reviewer backup fails back to claude-opus-5-5 in plan mode.
+  f.snapshot.provider = "codex";
+  f.snapshot.model = "gpt-6.3-astra";
+  f.snapshot.currentModeId = "plan";
+  f.snapshot.metadata = {
+    [NS + "tierId"]: "tier-reviewer",
+    [NS + "routedFrom"]: "claude::claude-opus-5-5",
+    [NS + "maxModeRank"]: 0,
+    [NS + "routedModeId"]: "plan",
+  };
+  await f.store.setCooldown({
+    provider: "claude", model: "claude-opus-5-5", reason: "rate_limit", detail: "429",
+    now: new Date(f.clock.now), expiresAt: new Date(f.clock.now + 60_000), resetKnown: true,
+  });
+  f.clock.now += 65_000;
+  await f.scheduler.tick();
+  assert.equal(f.created.length, 1);
+  assert.equal(f.created[0].config.provider, "claude/claude-opus-5-5");
+  assert.equal(f.created[0].config.modeId, "plan");
+  assert.equal(f.created[0].metadata?.[NS + "tierId"], "tier-reviewer");
+});

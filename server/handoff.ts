@@ -9,7 +9,7 @@ import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import type { RouterSettings } from "../shared/settings";
 import { METADATA_NS, PLUGIN_ID, TIMELINE_NOTICE_KIND } from "../shared/constants";
-import { candidateKey, resolveFriendlyDisplay, type TimelineNoticeData } from "../shared/types";
+import { candidateKey, resolveFriendlyDisplay, type CatalogProvider, type TimelineNoticeData } from "../shared/types";
 import { buildCatalog } from "./catalog";
 import type { CooldownStore } from "./cooldown-store";
 import type { HealthProber } from "./health-probe";
@@ -529,11 +529,17 @@ async function performHandoff(input: HandoffInput, targetReady: () => void): Pro
   const recordSkipped = (reason: string) => store.recordEvent({
     kind: "midflight_skipped", agentId, fromKey, reason, tierId: null, toKey: null, replacementAgentId: null,
   });
-  const exhausted = async (reason: string, tierName: string | null = null): Promise<MidflightHandoffResult> => {
+  const exhausted = async (
+    reason: string,
+    tierName: string | null = null,
+    tierId: string | null = null,
+    tierLookup?: { catalog?: CatalogProvider[]; modeId?: string; tierId?: string; maxModeRank?: number },
+  ): Promise<MidflightHandoffResult> => {
     const cleanReason = redactSecrets(reason);
     await Promise.allSettled([
       store.recordEvent({ kind: "midflight_exhausted", agentId, fromKey, reason: cleanReason,
-        tierId: findTierForRequest(settings.tiers, provider, model)?.id ?? null, toKey: null, replacementAgentId: null }),
+        tierId: tierId ?? findTierForRequest(settings.tiers, provider, model, tierLookup?.catalog, tierLookup)?.id ?? null,
+        toKey: null, replacementAgentId: null }),
       appendNotice(paseo, agentId, {
         kind: "midflight_exhausted",
         fromKey,
@@ -568,11 +574,16 @@ async function performHandoff(input: HandoffInput, targetReady: () => void): Pro
       return { kind: "skipped", reason: "busy" };
     }
     const metadata = { ...agent.metadata, ...snapshot.metadata };
+    const rawTierId = metadata[NS + "tierId"];
+    const explicitTierId = typeof rawTierId === "string" && rawTierId.trim() ? rawTierId.trim() : undefined;
     const count = metadata[NS + "hops"];
     const hops = typeof count === "number" && Number.isSafeInteger(count) && count > 0 ? count : 0;
     if (hops >= settings.maxFailoverHops) {
-      const hopTier = findTierForRequest(settings.tiers, provider, model);
-      return exhausted("Maximum failover hops reached", hopTier?.name ?? null);
+      const hopTier = findTierForRequest(settings.tiers, provider, model, [], {
+        modeId: snapshot.currentModeId ?? undefined,
+        tierId: explicitTierId,
+      });
+      return exhausted("Maximum failover hops reached", hopTier?.name ?? null, hopTier?.id ?? null);
     }
     const prior = metadata[NS + "visited"];
     const visitedKeys = new Set<string>(Array.isArray(prior) ? prior.filter((k): k is string => typeof k === "string") : []);
@@ -586,7 +597,14 @@ async function performHandoff(input: HandoffInput, targetReady: () => void): Pro
     const routeRequest: RouteRequest = {
       provider, model, modeId: snapshot.currentModeId ?? undefined,
       thinkingOptionId: snapshot.thinkingOptionId ?? undefined, cwd,
+      ...(explicitTierId ? { tierId: explicitTierId } : {}),
       ...(inheritedModeCeiling !== undefined ? { maxModeRank: inheritedModeCeiling } : {}),
+    };
+    const tierLookup = {
+      catalog,
+      modeId: routeRequest.modeId,
+      tierId: routeRequest.tierId,
+      maxModeRank: routeRequest.maxModeRank,
     };
     const nextModeCeiling = sourceModeCeiling(routeRequest, catalog);
     let decision = await evaluateRoute({
@@ -598,10 +616,13 @@ async function performHandoff(input: HandoffInput, targetReady: () => void): Pro
       const candidateTarget = decision.target;
       const candidateToKey = candidateKey(candidateTarget.provider, candidateTarget.model);
       if (visitedKeys.has(candidateToKey)) {
-        return exhausted("Target already visited", decision.tier?.name ?? null);
+        return exhausted("Target already visited", decision.tier?.name ?? null, decision.tier?.id ?? null, tierLookup);
       }
       const checkedHealth = decision.checked.find(entry => entry.key.toLowerCase() === candidateToKey.toLowerCase());
       const tierCandidate = decision.tier?.candidates.find(
+        entry => candidateKey(entry.provider, entry.model).toLowerCase() === candidateToKey.toLowerCase() &&
+          (!candidateTarget.modeId || !entry.modeId || entry.modeId.toLowerCase() === candidateTarget.modeId.toLowerCase()),
+      ) ?? decision.tier?.candidates.find(
         entry => candidateKey(entry.provider, entry.model).toLowerCase() === candidateToKey.toLowerCase(),
       );
       // Models with Paseo Usage API data or a passing local HTTP check do not need an extra live ping.
@@ -654,7 +675,7 @@ async function performHandoff(input: HandoffInput, targetReady: () => void): Pro
     }
     const { target, tier } = decision;
     if (decision.action === "exhausted") {
-      return exhausted(decision.reason, tier?.name ?? null);
+      return exhausted(decision.reason, tier?.name ?? null, tier?.id ?? null, tierLookup);
     }
     if (decision.action !== "reroute" || !target) {
       await recordSkipped(decision.reason);
@@ -662,7 +683,7 @@ async function performHandoff(input: HandoffInput, targetReady: () => void): Pro
     }
     const toKey = candidateKey(target.provider, target.model);
     if (visitedKeys.has(toKey) && decision !== unavailableFallback) {
-      return exhausted("Target already visited", tier?.name ?? null);
+      return exhausted("Target already visited", tier?.name ?? null, tier?.id ?? null, tierLookup);
     }
     const page = await source.timeline.refetch({ direction: "tail", limit: 120, projection: "projected" });
     if (page.error || !page.entries.length) {
@@ -683,13 +704,16 @@ async function performHandoff(input: HandoffInput, targetReady: () => void): Pro
       ? metadata[NS + "relayOriginAgentId"] : agentId;
     const relayParentId = typeof metadata[NS + "relayParentId"] === "string" && metadata[NS + "relayParentId"]
       ? metadata[NS + "relayParentId"] : (agent.parentAgentId || undefined);
-    const originalTierId = metadata[NS + "tierId"];
     const rawFailbackTotal = metadata[NS + "failbackResumesTotal"];
     const failbackResumesTotal = typeof rawFailbackTotal === "number"
       && Number.isSafeInteger(rawFailbackTotal) && rawFailbackTotal > 0
       ? rawFailbackTotal
       : undefined;
-    const sourceTier = findTierForRequest(settings.tiers, provider, model, catalog);
+    const sourceTier = findTierForRequest(settings.tiers, provider, model, catalog, {
+      modeId: routeRequest.modeId,
+      tierId: routeRequest.tierId,
+      maxModeRank: routeRequest.maxModeRank,
+    });
     const reason = redactSecrets(decision.reason);
     const options: PaseoWorkspaceAgentCreateOptions = {
       config: {
@@ -708,7 +732,7 @@ async function performHandoff(input: HandoffInput, targetReady: () => void): Pro
         [NS + "routedTo"]: toKey, [NS + "reason"]: reason,
         [NS + "maxModeRank"]: nextModeCeiling, [NS + "routedModeId"]: target.modeId ?? null,
         ...(tier?.name ? { [NS + "tierName"]: tier.name } : {}),
-        [NS + "tierId"]: typeof originalTierId === "string" ? originalTierId : sourceTier?.id ?? tier?.id ?? null,
+        [NS + "tierId"]: explicitTierId ?? sourceTier?.id ?? tier?.id ?? null,
         [NS + "relayOriginAgentId"]: relayOriginAgentId,
         ...(relayParentId ? { [NS + "relayParentId"]: relayParentId } : {}),
         ...(failbackResumesTotal !== undefined ? { [NS + "failbackResumesTotal"]: failbackResumesTotal } : {}),

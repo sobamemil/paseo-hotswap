@@ -15,7 +15,14 @@ export interface RouteRequest {
   modeId?: string;
   thinkingOptionId?: string;
   cwd?: string;
+  /** Explicit or inherited HotSwap tier ID (`hotswap.tierId`). */
+  tierId?: string;
   /** Inherited upper permission rank (0 to 4) preserved across HotSwap hops and failbacks. */
+  maxModeRank?: number;
+}
+export interface FindTierOptions {
+  modeId?: string;
+  tierId?: string;
   maxModeRank?: number;
 }
 export interface RouteDecision {
@@ -61,11 +68,141 @@ function keyFor(catalog: Catalog, provider: string, name: string) {
   return candidateKey(lower(provider), lower(modelInfo(catalog, provider, name)?.id ?? name));
 }
 
+function candidatePermissionClass(candidate: RouteCandidate, catalog: Catalog): "read_only" | "writable" | null {
+  const modeId = candidate.modeId?.trim();
+  if (!modeId) return null;
+  return isReadOnlyMode(modeId, providerInfo(catalog, candidate.provider)) ? "read_only" : "writable";
+}
+
+function requestPermissionClass(
+  provider: string, options: FindTierOptions | undefined, catalog: Catalog,
+): "read_only" | "writable" | null {
+  const inherited = validModeRank(options?.maxModeRank);
+  if (inherited === 0) return "read_only";
+  const modeId = options?.modeId?.trim();
+  if (!modeId) {
+    return inherited !== undefined ? "writable" : null;
+  }
+  return isReadOnlyMode(modeId, providerInfo(catalog, provider)) ? "read_only" : "writable";
+}
+
+function findMatchingTierInFallbackChain(
+  tiers: readonly ModelTier[],
+  start: ModelTier,
+  matchingIds: ReadonlySet<string>,
+): ModelTier | null {
+  const visited = new Set<string>([start.id]);
+  let cursor: ModelTier | undefined = start;
+  while (cursor && !cursor.localOnly && cursor.onAllExhausted === "fallback_tier" && cursor.fallbackTierId) {
+    const next = tiers.find(tier => tier.id === cursor!.fallbackTierId);
+    if (!next || visited.has(next.id)) break;
+    visited.add(next.id);
+    if (matchingIds.has(next.id)) return next;
+    cursor = next;
+  }
+  return null;
+}
+
+export function findCandidateIndexInTier(
+  tier: ModelTier,
+  provider: string,
+  model: string,
+  catalog: Catalog = [],
+  options?: Pick<FindTierOptions, "modeId" | "maxModeRank">,
+  onlyEnabled = false,
+): number {
+  const key = keyFor(catalog, provider, model);
+  const matchingIndices: number[] = [];
+  for (let i = 0; i < tier.candidates.length; i++) {
+    if (keyFor(catalog, tier.candidates[i].provider, tier.candidates[i].model) === key) {
+      matchingIndices.push(i);
+    }
+  }
+  if (matchingIndices.length === 0) return -1;
+
+  const pick = (indices: readonly number[]): number => {
+    if (indices.length === 0) return -1;
+    if (!onlyEnabled) return indices[0];
+    return indices.find(i => tier.candidates[i].enabled) ?? -1;
+  };
+
+  const modeId = options?.modeId?.trim();
+  if (modeId) {
+    const desiredMode = lower(modeId);
+    const exact = matchingIndices.filter(i => {
+      const candidateMode = tier.candidates[i].modeId;
+      return Boolean(candidateMode) && lower(candidateMode!) === desiredMode;
+    });
+    if (exact.length > 0) return pick(exact);
+  }
+
+  const reqClass = requestPermissionClass(provider, options, catalog);
+  if (reqClass) {
+    const sameClass = matchingIndices.filter(i => candidatePermissionClass(tier.candidates[i], catalog) === reqClass);
+    if (sameClass.length > 0) return pick(sameClass);
+    const neutral = matchingIndices.filter(i => candidatePermissionClass(tier.candidates[i], catalog) === null);
+    if (neutral.length > 0) return pick(neutral);
+  }
+
+  return pick(matchingIndices);
+}
+
 export function findTierForRequest(
-  tiers: readonly ModelTier[], provider: string, model: string, catalog: Catalog = [],
+  tiers: readonly ModelTier[],
+  provider: string,
+  model: string,
+  catalog: Catalog = [],
+  options?: FindTierOptions,
 ): ModelTier | null {
   const key = keyFor(catalog, provider, model);
-  return tiers.find(tier => tier.candidates.some(c => keyFor(catalog, c.provider, c.model) === key)) ?? null;
+  const matching = tiers.filter(tier => tier.candidates.some(c => keyFor(catalog, c.provider, c.model) === key));
+  if (matching.length === 0) return null;
+
+  // 1. Explicit hotswap.tierId metadata if provided or inherited.
+  const explicitTierId = options?.tierId?.trim();
+  if (explicitTierId) {
+    const direct = matching.find(tier => tier.id === explicitTierId);
+    if (direct) return direct;
+    const explicitTier = tiers.find(tier => tier.id === explicitTierId);
+    if (explicitTier) {
+      const chained = findMatchingTierInFallbackChain(tiers, explicitTier, new Set(matching.map(t => t.id)));
+      if (chained) return chained;
+    }
+  }
+
+  if (matching.length === 1) return matching[0];
+
+  // 2. Exact (provider, model, modeId) match.
+  const modeId = options?.modeId?.trim();
+  if (modeId) {
+    const desiredMode = lower(modeId);
+    const exact = matching.find(tier =>
+      tier.candidates.some(c =>
+        keyFor(catalog, c.provider, c.model) === key && Boolean(c.modeId) && lower(c.modeId!) === desiredMode,
+      ),
+    );
+    if (exact) return exact;
+  }
+
+  // 3. Same permission class (read-only vs writable).
+  const reqClass = requestPermissionClass(provider, options, catalog);
+  if (reqClass) {
+    const sameClass = matching.find(tier =>
+      tier.candidates.some(c =>
+        keyFor(catalog, c.provider, c.model) === key && candidatePermissionClass(c, catalog) === reqClass,
+      ),
+    );
+    if (sameClass) return sameClass;
+    const neutral = matching.find(tier =>
+      tier.candidates.some(c =>
+        keyFor(catalog, c.provider, c.model) === key && candidatePermissionClass(c, catalog) === null,
+      ),
+    );
+    if (neutral) return neutral;
+  }
+
+  // 4. First matching tier fallback (preserve existing behavior when ambiguous).
+  return matching[0];
 }
 
 const planningId = /^(plan|reviewer|planning|read[-_ ]?only|review)$/i;
@@ -300,29 +437,40 @@ export async function evaluateRoute(input: RouteContext & {
   visitedTierIds?: ReadonlySet<string>;
 }): Promise<RouteDecision> {
   const { request, settings, catalog } = input;
-  const initial = findTierForRequest(settings.tiers, request.provider, request.model, catalog);
+  const initial = findTierForRequest(settings.tiers, request.provider, request.model, catalog, {
+    modeId: request.modeId,
+    tierId: request.tierId,
+    maxModeRank: request.maxModeRank,
+  });
   const checked: CandidateHealth[] = [];
   if (!initial) return { action: "unmatched", tier: null, target: null, reason: "No tier matches requested model", checked };
-  const requested = keyFor(catalog, request.provider, request.model);
   const readOnly = isReadOnlyMode(request.modeId, providerInfo(catalog, request.provider)) ||
     validModeRank(request.maxModeRank) === 0;
-  const seen = new Set<string>();
+  const visitedModels = new Set<string>();
   for (const key of input.visitedKeys ?? []) {
     const split = key.indexOf("::");
-    seen.add(split === -1 ? lower(key) : keyFor(catalog, key.slice(0, split), key.slice(split + 2)));
+    visitedModels.add(split === -1 ? lower(key) : keyFor(catalog, key.slice(0, split), key.slice(split + 2)));
   }
+  const seenCandidates = new Set<string>();
   const ctx = { ...input, cwd: input.cwd ?? request.cwd };
   const tiers = new Set(input.visitedTierIds);
   let tier: ModelTier | undefined = initial;
   while (tier && !tiers.has(tier.id)) {
     tiers.add(tier.id);
-    const preferred = tier === initial ? tier.candidates.find(c => c.enabled &&
-      keyFor(catalog, c.provider, c.model) === requested) : undefined;
+    const preferredIndex = tier === initial
+      ? findCandidateIndexInTier(tier, request.provider, request.model, catalog, {
+        modeId: request.modeId,
+        maxModeRank: request.maxModeRank,
+      }, true)
+      : -1;
+    const preferred = preferredIndex >= 0 ? tier.candidates[preferredIndex] : undefined;
     const candidates = preferred ? [preferred, ...tier.candidates] : tier.candidates;
     for (const candidate of candidates) {
-      const key = keyFor(catalog, candidate.provider, candidate.model);
-      if (seen.has(key) || !candidate.enabled) continue;
-      seen.add(key);
+      if (!candidate.enabled) continue;
+      const modelKey = keyFor(catalog, candidate.provider, candidate.model);
+      const candKey = candidate.id || `${modelKey}::${lower(candidate.modeId ?? "")}`;
+      if (seenCandidates.has(candKey) || visitedModels.has(modelKey)) continue;
+      seenCandidates.add(candKey);
       const modeId = resolveTargetMode(request, candidate, catalog);
       const targetProvider = providerInfo(catalog, candidate.provider);
       if (candidate !== preferred && !modeId && requiresTargetMode(request, targetProvider, catalog)) {
@@ -332,6 +480,7 @@ export async function evaluateRoute(input: RouteContext & {
           cooldownExpiresAt: null, remainingPct: null });
         continue;
       }
+      visitedModels.add(modelKey);
       const verifyBackup = input.applyPreflightRefusal && candidate !== preferred && tier.onAllExhausted === "refuse";
       const health = await assess(ctx, candidate, verifyBackup ? "refuse" : undefined);
       checked.push(health);

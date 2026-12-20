@@ -2085,3 +2085,93 @@ test("multi-hop preflight and midflight preserve Claude acceptEdits ceiling thro
   assert.equal(created[0].metadata?.[NS + "maxModeRank"], 2);
   assert.equal(created[0].metadata?.[NS + "routedModeId"], "auto");
 });
+
+test("same provider and model across orchestrator and reviewer tiers respects modeId, explicit tierId, and shared cooldown", async t => {
+  const { services, settings, invoke, turn, dir, store, agent, snapshot, created } = await fixture(t);
+  settings.tiers = [
+    {
+      id: "tier-orchestrator", name: "Orchestrator", localOnly: false, onAllExhausted: "keep_original", fallbackTierId: null,
+      candidates: [
+        { id: "orch-gemini", provider: "opencode", model: "aistudio2api/gemini-4-neon", modeId: "build", enabled: true },
+        { id: "orch-claude", provider: "claude", model: "claude-opus-5-5", modeId: "bypassPermissions", enabled: true },
+      ],
+    },
+    {
+      id: "tier-reviewer", name: "Reviewer", localOnly: false, onAllExhausted: "keep_original", fallbackTierId: null,
+      candidates: [
+        { id: "rev-claude", provider: "claude", model: "claude-opus-5-5", modeId: "plan", enabled: true },
+        { id: "rev-codex", provider: "codex", model: "gpt-6.3-astra", modeId: "plan", enabled: true },
+      ],
+    },
+  ];
+  const providers: CatalogProvider[] = [
+    {
+      id: "opencode", label: "OpenCode", status: "available",
+      modes: [
+        { id: "build", label: "Build", permissionTier: "moderate" },
+        { id: "plan", label: "Plan", permissionTier: "planning" },
+      ],
+      models: [{ id: "aistudio2api/gemini-4-neon", label: "Gemini 4 Neon", aliases: [], thinkingOptions: [] }],
+    },
+    {
+      id: "claude", label: "Claude", status: "available",
+      modes: [
+        { id: "plan", label: "Plan Mode", permissionTier: "planning" },
+        { id: "bypassPermissions", label: "Bypass", permissionTier: "dangerous", isUnattended: true },
+      ],
+      models: [{ id: "claude-opus-5-5", label: "Claude Opus 5.5", aliases: [], thinkingOptions: [] }],
+    },
+    {
+      id: "codex", label: "Codex", status: "available",
+      modes: [
+        { id: "plan", label: "Plan", permissionTier: "planning" },
+        { id: "full-access", label: "Full Access", permissionTier: "dangerous", isUnattended: true },
+      ],
+      models: [{ id: "gpt-6.3-astra", label: "GPT-6.3 Astra", aliases: [], thinkingOptions: [] }],
+    },
+  ];
+  services.healthProber.getCatalogProviders = async () => providers;
+
+  // Healthy Reviewer-Claude (plan) stays on claude-opus-5-5 (no reroute).
+  const healthyReviewer = await invoke("agent.create.before", {
+    request: { workspaceId: "ws", config: { provider: "claude", model: "claude-opus-5-5", modeId: "plan", cwd: dir } },
+  });
+  assert.equal(healthyReviewer, undefined);
+
+  // Midflight limit on Reviewer-Claude (plan) records shared cooldown and hands off within tier-reviewer.
+  agent.provider = "claude";
+  agent.metadata = {};
+  snapshot.provider = "claude";
+  snapshot.model = "claude-opus-5-5";
+  snapshot.currentModeId = "plan";
+  snapshot.metadata = {};
+  await turn();
+  await eventually(() => store.hasHandledTurn(JSON.stringify([agent.id, "t1"])));
+  assert.equal(created.length, 1);
+  assert.equal(created[0].config.provider, "codex/gpt-6.3-astra");
+  assert.equal(created[0].config.modeId, "plan");
+  assert.equal(created[0].metadata?.[NS + "tierId"], "tier-reviewer");
+
+  // Shared cooldown blocks bypassPermissions too and reroutes within tier-orchestrator.
+  const orchReroute = await invoke("agent.create.before", {
+    request: { workspaceId: "ws", config: { provider: "claude", model: "claude-opus-5-5", modeId: "bypassPermissions", cwd: dir } },
+  });
+  assert.equal(orchReroute?.config.provider, "opencode");
+  assert.equal(orchReroute?.config.model, "aistudio2api/gemini-4-neon");
+  assert.equal(orchReroute?.metadata?.[NS + "tierId"], "tier-orchestrator");
+
+  // Explicit hotswap.tierId metadata overrides modeId in preflight.
+  const explicitTierReroute = await invoke("agent.create.before", {
+    request: {
+      workspaceId: "ws",
+      config: { provider: "claude", model: "claude-opus-5-5", modeId: "bypassPermissions", cwd: dir },
+      metadata: { [NS + "tierId"]: "tier-reviewer" },
+    },
+  });
+  assert.equal(explicitTierReroute?.config.provider, "codex");
+  assert.equal(explicitTierReroute?.config.model, "gpt-6.3-astra");
+  assert.equal(explicitTierReroute?.metadata?.[NS + "tierId"], "tier-reviewer");
+  await eventually(() => store.listHistory().filter(row => row.kind === "preflight_reroute").length === 2);
+  const preflightTiers = store.listHistory().filter(row => row.kind === "preflight_reroute").map(row => row.tierId);
+  assert.deepEqual(preflightTiers.sort(), ["tier-orchestrator", "tier-reviewer"]);
+});

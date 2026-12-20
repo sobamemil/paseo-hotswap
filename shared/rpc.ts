@@ -101,6 +101,7 @@ export const testRouteRpc = defineRpc({
     model: z.string().min(1),
     modeId: z.string().optional(),
     thinkingOptionId: z.string().optional(),
+    tierId: z.string().min(1).optional(),
   }),
   output: TestRouteResultSchema,
 });
