@@ -1285,6 +1285,7 @@ test("interactive failback appends one validated private context, never ordinary
       agentId: "replacement", workspaceId: null, provider: "beta", cwd: dir, reason: "resume",
       purpose: history ? "history" : "interactive", title: null, background: false, labels: {},
       metadata: { [NS + "pinned"]: true, [NS + "failbackFrom"]: sourceId, [NS + "failbackContextPath"]: path },
+      capabilities: { tools: true, disabledTools: [], appendSystemPrompt: true, mcpServers: true },
       appendSystemPrompt: append, tools: [], env: {}, mcpServers: {},
     } });
   const result = await open(contextPath);
