@@ -6,7 +6,7 @@
 <p align="center"><strong>Paseo에서 모델이 한도에 닿으면 다음 모델로 이어가고, 한도가 풀리면 우선순위가 높은 모델로 돌아옵니다.</strong></p>
 
 <p align="center">
-  <img alt="HotSwap v0.6.3" src="https://img.shields.io/badge/HotSwap-v0.6.3-ffb533?style=flat-square">
+  <img alt="HotSwap v0.6.5" src="https://img.shields.io/badge/HotSwap-v0.6.5-ffb533?style=flat-square">
   <img alt="Paseo ≥ 0.20.3" src="https://img.shields.io/badge/Paseo-%E2%89%A5%200.20.3-30343d?style=flat-square">
   <a href="LICENSE"><img alt="MIT" src="https://img.shields.io/badge/License-MIT-218566?style=flat-square"></a>
 </p>
@@ -94,6 +94,7 @@ Antigravity는 `extends` 없이 사용자 지정 공급자 이름을 `better-pas
 ### 권한과 데이터
 
 - **권한 일치 유지**: v0.6.1부터 전환과 복귀에 원래 권한 상한을 적용합니다. 읽기 전용은 확인된 읽기 전용 모드만 선택합니다. 예외는 원래 모드가 공급자 목록에서 확인된 최상위 쓰기 모드(예: OpenCode `build`)이고 대체 모델에 유효한 `modeId`(예: `bypassPermissions`, `full-access`)를 직접 지정한 경우입니다. 이때도 상속받은 상한과 명시적인 무인 실행 금지 설정은 넘지 못합니다.
+- **여러 그룹에서 같은 모델 공유**: v0.6.5부터 같은 `(provider, model)`을 역할별 여러 그룹에 넣을 수 있습니다(예: 오케스트레이터 그룹의 `bypassPermissions`와 리뷰어 그룹의 `plan`). 경로 해석은 명시된 `hotswap.tierId`, 정확한 `modeId`, 권한 등급, 첫 일치 그룹 순으로 구분하며 대기 상태는 `provider::model` 단위로 공유합니다.
 - **로컬 전용**은 다른 그룹으로 넘어가지 않게 막습니다. 실제 실행 위치를 확인하지는 않으므로 해당 그룹에는 로컬 모델만 넣으세요.
 - **전달 내용과 비용**: 후속 채팅을 열면 원래 시스템 프롬프트와 민감 정보를 일부 가린 최근 대화, 최근 이미지 최대 4장이 다른 공급자에게 전달될 수 있습니다. 모든 민감 정보를 제거한다는 보장은 없습니다. 사용량과 로컬 상태 확인 URL이 모두 없는 모델은 수동 새로고침, 대화 중 전환, 자동 복귀 때 유료 확인 요청을 받을 수 있습니다. [데이터와 요금 자세히 보기](OVERVIEW.ko.md#데이터와-요금).
 

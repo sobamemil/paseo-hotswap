@@ -52,6 +52,7 @@ Then stack the accounts in one HotSwap tier in order, for example Account 1 → 
 ## Permission modes
 
 - **Permission parity**: Since v0.6.1, switches and returns carry a permission ceiling. Read-only sessions need a confirmed read-only target. A valid, explicitly configured backup `modeId` such as `bypassPermissions` or `full-access` can exceed the source rank only from a catalog-confirmed top writable mode such as OpenCode `build`. Inherited ceilings and an explicit non-unattended restriction still apply.
+- **Same model across tiers**: Since v0.6.5, the same `(provider, model)` can appear in multiple tiers for different roles (for example `bypassPermissions` in an orchestrator tier and `plan` in a reviewer tier). Routing resolves ambiguity by explicit `hotswap.tierId`, exact `modeId`, permission class, then first matching tier, while cooldowns stay shared per `provider::model`.
 
 ## Data and billing
 

@@ -6,7 +6,7 @@
 <p align="center"><strong>When a model hits its limit, continue on a backup in Paseo and return when capacity recovers.</strong></p>
 
 <p align="center">
-  <img alt="HotSwap v0.6.3" src="https://img.shields.io/badge/HotSwap-v0.6.3-ffb533?style=flat-square">
+  <img alt="HotSwap v0.6.5" src="https://img.shields.io/badge/HotSwap-v0.6.5-ffb533?style=flat-square">
   <img alt="Paseo ≥ 0.20.3" src="https://img.shields.io/badge/Paseo-%E2%89%A5%200.20.3-30343d?style=flat-square">
   <a href="LICENSE"><img alt="MIT" src="https://img.shields.io/badge/License-MIT-218566?style=flat-square"></a>
 </p>
@@ -94,6 +94,7 @@ Then stack the accounts in one HotSwap tier in order, for example Account 1 → 
 ### Permissions and data
 
 - **Permission parity**: Since v0.6.1, switches and returns carry a permission ceiling. Read-only sessions need a confirmed read-only target. A valid, explicitly configured backup `modeId` such as `bypassPermissions` or `full-access` can exceed the source rank only from a catalog-confirmed top writable mode such as OpenCode `build`. Inherited ceilings and an explicit non-unattended restriction still apply.
+- **Same model across tiers**: Since v0.6.5, the same `(provider, model)` can appear in multiple tiers for different roles (for example `bypassPermissions` in an orchestrator tier and `plan` in a reviewer tier). Routing disambiguates by explicit `hotswap.tierId`, exact `modeId`, permission class, then first matching tier, while sharing cooldowns per `provider::model`.
 - **Local only** blocks fallback to other groups. It does not verify where a model runs. Include only local models in that group.
 - **Context and costs**: A continuation can send the original system prompt, partially redacted recent history and up to four recent images to a different provider. Redaction is not a privacy guarantee. A manual usage refresh, mid-turn handoff or automatic return may use a billable availability check for models without telemetry or a local health URL. [Data and billing details](OVERVIEW.md#data-and-billing).
 
