@@ -6,7 +6,7 @@
 <p align="center"><strong>Paseo에서 모델이 한도에 닿으면 다음 모델로 이어가고, 한도가 풀리면 우선순위가 높은 모델로 돌아옵니다.</strong></p>
 
 <p align="center">
-  <img alt="HotSwap v0.6.6" src="https://img.shields.io/badge/HotSwap-v0.6.6-ffb533?style=flat-square">
+  <img alt="HotSwap v0.6.7" src="https://img.shields.io/badge/HotSwap-v0.6.7-ffb533?style=flat-square">
   <img alt="Paseo ≥ 0.20.3" src="https://img.shields.io/badge/Paseo-%E2%89%A5%200.20.3-30343d?style=flat-square">
   <a href="LICENSE"><img alt="MIT" src="https://img.shields.io/badge/License-MIT-218566?style=flat-square"></a>
 </p>
