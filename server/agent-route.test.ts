@@ -9,7 +9,7 @@ import contribute from "../index.server";
 import { METADATA_NS } from "../shared/constants";
 import { clearAllCooldownsRpc, getAgentRouteRpc, setManualCooldownRpc, testRouteRpc } from "../shared/rpc";
 import { RouterSettingsSchema } from "../shared/settings";
-import { readAgentRoute } from "./agent-route";
+import { readAgentRoute, resolvePrefixedModel } from "./agent-route";
 
 function mock<T>(value: Partial<T>): T {
   return value as T;
@@ -87,6 +87,31 @@ test("readAgentRoute preserves sub-provider prefix when runtimeInfo only echoes 
     routedFrom: null,
     status: null,
   });
+});
+
+test("resolvePrefixedModel preserves sub-provider prefixes without guessing across ambiguous prefixes", () => {
+  assert.equal(
+    resolvePrefixedModel({ configuredModel: "aistudio2api/gemini-helium", runtimeModel: "gemini-helium" }),
+    "aistudio2api/gemini-helium",
+  );
+  assert.equal(
+    resolvePrefixedModel({ configuredModel: "gemini-helium", runtimeModel: "gemini-helium", routedModel: "aistudio2api/gemini-helium" }),
+    "aistudio2api/gemini-helium",
+  );
+  assert.equal(
+    resolvePrefixedModel({
+      configuredModel: "gemini-helium",
+      fallbackModels: ["aistudio2api/gemini-helium", "deploy/deepseek-v4"],
+    }),
+    "aistudio2api/gemini-helium",
+  );
+  assert.equal(
+    resolvePrefixedModel({
+      configuredModel: "gemini-4-neon",
+      fallbackModels: ["aistudio2api/gemini-4-neon", "google-ai-plan/gemini-4-neon"],
+    }),
+    "gemini-4-neon",
+  );
 });
 
 test("readAgentRoute falls back to configured model when runtimeInfo is absent", async () => {

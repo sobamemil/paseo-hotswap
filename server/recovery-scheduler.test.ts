@@ -1265,3 +1265,47 @@ test("recordFailbackBounce cancels scheduled recovery, escalates backoff, and re
   const afterClear = f.scheduler.recordFailbackBounce("alpha", "high", f.settings, f.clock.now);
   assert.equal(afterClear, f.clock.now + 60 * 60_000);
 });
+
+test("recovery preserves opencode sub-provider prefix when snapshot.model echoes bare suffix", async t => {
+  const f = await fixture(t);
+  f.settings.tiers = [{
+    id: "tier-worker", name: "Worker", localOnly: false, onAllExhausted: "keep_original", fallbackTierId: null,
+    candidates: [
+      { id: "c1", provider: "antigravity", model: "claude-sonnet-5-5", enabled: true },
+      { id: "c2", provider: "opencode", model: "aistudio2api/gemini-helium", modeId: "build", enabled: true },
+    ],
+  }];
+  f.catalog.splice(0, f.catalog.length,
+    CatalogProviderSchema.parse({
+      id: "antigravity", label: "Antigravity", status: "available",
+      models: [{ id: "claude-sonnet-5-5", label: "Sonnet" }],
+      modes: [
+        { id: "accept-edits", label: "Accept edits", permissionTier: "moderate" },
+        { id: "full-access", label: "Full", permissionTier: "dangerous", isUnattended: true },
+      ],
+    }),
+    CatalogProviderSchema.parse({
+      id: "opencode", label: "OpenCode", status: "available",
+      models: [{ id: "aistudio2api/gemini-helium", label: "Helium" }],
+      modes: [{ id: "build", label: "Build", permissionTier: "moderate" }],
+    }),
+  );
+  f.snapshot.provider = "opencode";
+  f.snapshot.model = "gemini-helium";
+  f.snapshot.runtimeInfo = { provider: "opencode", sessionId: "s1", model: "gemini-helium" };
+  f.snapshot.currentModeId = "build";
+  f.snapshot.metadata = {
+    [NS + "tierId"]: "tier-worker",
+    [NS + "routedFrom"]: "antigravity::claude-sonnet-5-5",
+    [NS + "routedTo"]: "opencode::aistudio2api/gemini-helium",
+    [NS + "maxModeRank"]: 4,
+    [NS + "routedModeId"]: "build",
+  };
+  await f.store.setCooldown({
+    provider: "antigravity", model: "claude-sonnet-5-5", reason: "rate_limit", detail: "429",
+    now: new Date(f.clock.now), expiresAt: new Date(f.resetAt), resetKnown: true,
+  });
+  await f.fire();
+  assert.equal(f.created.length, 1);
+  assert.equal(f.created[0].config.provider, "antigravity/claude-sonnet-5-5");
+});

@@ -3,6 +3,7 @@ import type { PaseoApi } from "@getpaseo/client";
 import type { PluginHookEvents, PluginHookRequests, PluginServerContext } from "@getpaseo/plugin/server";
 import type { RouterSettings } from "../shared/settings";
 import { candidateKey, type CandidateHealth, type CatalogProvider } from "../shared/types";
+import { resolvePrefixedModel } from "./agent-route";
 import { buildCatalog } from "./catalog";
 import {
   appendNotice, executeMidflightHandoff, NS, readValidatedFailbackContext, redactSecrets, relayHandoffResultToParent,
@@ -276,7 +277,11 @@ export function registerHooks(
         const route = relayRoute(meta[NS + "routedTo"]);
         const prov = snap.provider || agent.provider || route?.provider || "unknown";
         const routeModel = route?.provider.toLowerCase() === prov.toLowerCase() ? route.model : undefined;
-        const mod = snap.model?.trim() || snap.runtimeInfo?.model?.trim() || resolvedModel || routeModel || "unknown";
+        const mod = resolvePrefixedModel({
+          configuredModel: snap.model,
+          runtimeModel: snap.runtimeInfo?.model,
+          routedModel: resolvedModel || routeModel,
+        }) || "unknown";
         relaying.add(originAgentId);
         try {
           await relayHandoffResultToParent({
@@ -312,8 +317,16 @@ export function registerHooks(
       const mergedMeta = { ...agent.metadata, ...snapshot?.metadata };
       const route = relayRoute(mergedMeta[NS + "routedTo"]);
       const routeModel = route?.provider.toLowerCase() === provider.toLowerCase() ? route.model : undefined;
-      const model = snapshot?.model?.trim() || snapshot?.runtimeInfo?.model?.trim() || routeModel
-        || defaultModel(await buildCatalog(paseo, healthProber, { cwd: snapshot?.cwd }), provider);
+      const tierModelsForProvider = settings.tiers
+        .flatMap(tier => tier.candidates)
+        .filter(candidate => candidate.provider.toLowerCase() === provider.toLowerCase())
+        .map(candidate => candidate.model);
+      const model = resolvePrefixedModel({
+        configuredModel: snapshot?.model,
+        runtimeModel: snapshot?.runtimeInfo?.model,
+        routedModel: routeModel,
+        fallbackModels: tierModelsForProvider,
+      }) || defaultModel(await buildCatalog(paseo, healthProber, { cwd: snapshot?.cwd }), provider);
       if (!model) return;
       recovery?.cancelPendingFailback(agent.id);
       services.recoveryProber?.invalidate(candidateKey(provider, model));

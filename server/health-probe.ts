@@ -5,7 +5,7 @@ import type { CatalogProvider } from "../shared/types";
 
 export interface ProbeResult {
   healthy: boolean;
-  status: "healthy" | "provider_unavailable" | "probe_offline";
+  status: "healthy" | "usage_exhausted" | "provider_unavailable" | "probe_offline";
   detail: string;
 }
 interface Refresh { forceRefresh?: boolean; cwd?: string }
@@ -51,23 +51,25 @@ function catalog(snapshot: PaseoProviderSnapshotResult): CatalogProvider[] {
   });
 }
 
-function loopbackGet(url: URL, timeoutMs: number): Promise<boolean> {
-  return new Promise<boolean>(resolve => {
+type LoopbackProbe = { ok: boolean; statusCode: number };
+
+function loopbackGet(url: URL, timeoutMs: number): Promise<LoopbackProbe> {
+  return new Promise<LoopbackProbe>(resolve => {
     // Never resolve a local alias through user-configured DNS or follow a redirect.
     if (url.hostname === "localhost") url.hostname = "127.0.0.1";
     const request = get(url, { agent: false }, response => {
       const code = response.statusCode ?? 0;
       response.destroy();
-      finish(code >= 200 && code < 400);
+      finish({ ok: code >= 200 && code < 400, statusCode: code });
     });
-    const finish = (ok: boolean) => {
+    const finish = (result: LoopbackProbe) => {
       clearTimeout(timer);
       request.destroy();
-      resolve(ok);
+      resolve(result);
     };
-    const timer = setTimeout(() => finish(false), Math.min(timeoutMs, 400));
-    request.once("error", () => finish(false));
-  }).catch(() => false);
+    const timer = setTimeout(() => finish({ ok: false, statusCode: 0 }), Math.min(timeoutMs, 400));
+    request.once("error", () => finish({ ok: false, statusCode: 0 }));
+  }).catch(() => ({ ok: false, statusCode: 0 }));
 }
 
 type CacheEntry<T> = { pending: Promise<T>; until: number };
@@ -88,7 +90,7 @@ export function createHealthProber({ cacheTtlMs = 15_000, probeTimeoutMs = 400 }
   cacheTtlMs?: number; probeTimeoutMs?: number;
 } = {}): HealthProber {
   let snapshots = new WeakMap<PaseoApi, Map<string, CacheEntry<CatalogProvider[]>>>();
-  const probes = new Map<string, CacheEntry<boolean>>();
+  const probes = new Map<string, CacheEntry<LoopbackProbe>>();
   function getCatalogProviders(paseo: PaseoApi, options: Refresh = {}) {
     const cache = snapshots.get(paseo) ?? new Map<string, CacheEntry<CatalogProvider[]>>();
     snapshots.set(paseo, cache);
@@ -107,7 +109,7 @@ export function createHealthProber({ cacheTtlMs = 15_000, probeTimeoutMs = 400 }
     invalidate() { snapshots = new WeakMap(); probes.clear(); },
     async check(paseo, provider, _model, options = {}) {
       const id = provider.trim().toLowerCase();
-      const [providers, reachable] = await Promise.all([
+      const [providers, localProbe] = await Promise.all([
         getCatalogProviders(paseo, options),
         options.useLocalProbes === false ? null : probe(options.healthCheckUrl, options.forceRefresh),
       ]);
@@ -115,7 +117,13 @@ export function createHealthProber({ cacheTtlMs = 15_000, probeTimeoutMs = 400 }
       if (entry?.status === "unavailable") {
         return { healthy: false, status: "provider_unavailable", detail: "Provider unavailable" };
       }
-      if (reachable === false) {
+      if (localProbe && !localProbe.ok) {
+        if (localProbe.statusCode === 429) {
+          return { healthy: false, status: "usage_exhausted", detail: "Local health check rate limited (429)" };
+        }
+        if (localProbe.statusCode === 503) {
+          return { healthy: false, status: "provider_unavailable", detail: "Local health check unavailable (503)" };
+        }
         return { healthy: false, status: "probe_offline", detail: "Local health check unreachable" };
       }
       return { healthy: true, status: "healthy", detail: entry?.status === "available" ? "Available" : "Availability unknown" };

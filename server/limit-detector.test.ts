@@ -176,14 +176,15 @@ for (const text of ["HTTP 402 can occur when billing is disabled.", "402 files p
   });
 }
 
-for (const [text, reason] of [
-  ["[System Error] HTTP/2 402 balance exhausted", "spend_cap"], ["Error: 402: payment required", "spend_cap"],
-  ["unknown model key MODEL_PLACEHOLDER_M535: model not found", "provider_unreachable"],
+for (const [text, reason, postToolAllowed] of [
+  ["[System Error] HTTP/2 402 balance exhausted", "spend_cap", true],
+  ["Error: 402: payment required", "spend_cap", false],
+  ["unknown model key MODEL_PLACEHOLDER_M535: model not found", "provider_unreachable", false],
 ] as const) {
   test("recognize standalone notice: " + text, () => {
     const reply = { type: "assistant_message", text };
     assert.equal(completed(reply)?.reason, reason);
-    assert.equal(completed({ type: "tool_call" }, reply), null);
+    assert.equal(completed({ type: "tool_call" }, reply)?.reason ?? null, postToolAllowed ? reason : null);
     assert.equal(failed(text)?.reason, reason);
   });
 }
@@ -214,15 +215,15 @@ test("catalog key matching is bounded to 200 characters", () => {
   assert.equal(failed(message(201)), null);
 });
 
-test("every error signal is limited to the first 4096 Unicode code points", () => {
-  const prefix = "😀".repeat(4096);
-  const text = prefix + " HTTP 402";
-  assert.equal(failed(text), null);
-  assert.equal(failed("failure", text), null);
-  assert.equal(completed({ type: "error", code: text }), null);
-  assert.equal(completed({ type: "notification", level: "warning", text }), null);
+test("every error signal is bounded to 4096 head+tail Unicode code points", () => {
+  const middle = "😀".repeat(2048) + " HTTP 402 " + "😀".repeat(2048);
+  assert.equal(failed(middle), null);
+  assert.equal(failed("failure", middle), null);
+  assert.equal(completed({ type: "error", code: middle }), null);
+  assert.equal(completed({ type: "notification", level: "warning", text: middle }), null);
   assert.equal(detectLimitFailure({ outcome: { kind: "failed", error: { message: "failure" } },
-    turnItems: [{ type: "assistant_message", text }] }), null);
+    turnItems: [{ type: "assistant_message", text: middle }] }), null);
+  assert.equal(failed("😀".repeat(4096) + " HTTP 402")?.reason, "spend_cap");
   assert.equal(failed("😀".repeat(4087) + " HTTP 402")?.reason, "spend_cap");
 });
 
@@ -340,4 +341,50 @@ test("multi-timestamp proxy errors prefer the latest future upstream reset over 
     multiSignal?.resetAt?.toISOString(),
     new Date(at1234.getTime() + (4 * 3600 + 25 * 60 + 12) * 1000).toISOString(),
   );
+});
+
+test("detects multi-account proxy exhaustion phrases, long-body tail signals, per-signal context errors, and prefixed/post-tool stop notices", () => {
+  // 1. Multi-account proxy exhaustion phrases.
+  for (const msg of [
+    "all accounts exhausted",
+    "no available accounts",
+    "account pool exhausted",
+    "All available accounts for model gemini-helium are cooling down",
+    "사용 가능 계정이 모두 대기 상태입니다",
+  ]) {
+    assert.equal(failed(msg)?.reason, "quota_exhausted", msg);
+  }
+
+  // 2. Long (> 4096 code points) error body captures trailing RESOURCE_EXHAUSTED and resetAt.
+  const longError = "stack line\n".repeat(600) + "status: RESOURCE_EXHAUSTED. Please retry in 4h25m12s.";
+  const tailDetected = failed(longError);
+  assert.equal(tailDetected?.reason, "quota_exhausted");
+  assert.equal(
+    tailDetected?.resetAt?.toISOString(),
+    new Date(observedAt.getTime() + (4 * 3600 + 25 * 60 + 12) * 1000).toISOString(),
+  );
+  // Middle buried token outside head (2048) and tail (2048) stays ignored.
+  assert.equal(failed("a".repeat(3000) + " HTTP 402 " + "b".repeat(3000)), null);
+  // Cut at 2048 head or tail boundary never manufactures HTTP 402.
+  assert.equal(failed("a".repeat(2039) + " HTTP 4020" + "b".repeat(3000)), null);
+  assert.equal(failed("a".repeat(3000) + " HTTP 1402 " + "b".repeat(2040)), null);
+
+  // 3. contextError in one signal does not suppress a real quota/429 error in another signal.
+  const mixedSignals = detectLimitFailure({
+    outcome: { kind: "failed", error: { message: "HTTP 429 Quota exceeded" } },
+    turnItems: [{ type: "notification", level: "warning", message: "token budget exceeded" }],
+    observedAt,
+  });
+  assert.equal(mixedSignals?.reason, "quota_exhausted");
+  // Same-event code 429 + context_length_exceeded still stays ignored.
+  assert.equal(failed("context_length_exceeded", "429"), null);
+
+  // 4. Prefixed stopNotice and post-tool provider/system stop notices.
+  assert.equal(completed({ type: "assistant_message", text: "[aistudio2api] All accounts exhausted" })?.reason, "quota_exhausted");
+  assert.equal(completed({ type: "tool_call" }, { type: "assistant_message", text: "[aistudio2api] All accounts exhausted" })?.reason, "quota_exhausted");
+  assert.equal(completed({ type: "tool_call" }, { type: "assistant_message", text: "[System Error] Quota exceeded. Please retry in 2h." })?.reason, "quota_exhausted");
+  assert.equal(completed({ type: "tool_call" }, { type: "assistant_message", text: "All available accounts for model gemini-helium are cooling down." })?.reason, "quota_exhausted");
+  // Explanatory prose or bare tool error summaries after tool calls still stay ignored.
+  assert.equal(completed({ type: "tool_call" }, { type: "assistant_message", text: "[aistudio2api] Rate limit exceeded means too many requests." }), null);
+  assert.equal(completed({ type: "tool_call" }, { type: "assistant_message", text: "rate limit exceeded" }), null);
 });

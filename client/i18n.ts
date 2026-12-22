@@ -198,6 +198,7 @@ export const messages = defineTranslations({
         probe_offline: "Offline",
         disabled: "Off",
         unchecked: "Not checked",
+        usageUnlinked: "Usage unlinked",
         quota: "{{value}}% left",
         quotaWindow: {
           "5h": "5h",
@@ -272,6 +273,8 @@ export const messages = defineTranslations({
         usageUnknown: "Usage unknown",
         providerUnavailable: "Provider unavailable",
         localOffline: "Local health check unreachable",
+        localRateLimited: "Local health check rate limited (429)",
+        localUnavailable: "Local health check unavailable (503)",
         available: "Available",
         unknown: "Availability unknown",
         healthUnknown: "Health unknown",
@@ -509,6 +512,7 @@ export const messages = defineTranslations({
         probe_offline: "연결 안 됨",
         disabled: "꺼짐",
         unchecked: "확인 전",
+        usageUnlinked: "사용량 미연결",
         quota: "잔여 {{value}}%",
         quotaWindow: {
           "5h": "5시간",
@@ -583,6 +587,8 @@ export const messages = defineTranslations({
         usageUnknown: "사용량을 확인할 수 없습니다.",
         providerUnavailable: "공급자를 사용할 수 없습니다.",
         localOffline: "로컬 상태 확인 주소에 연결할 수 없습니다.",
+        localRateLimited: "로컬 상태 확인에서 한도 초과(429)를 반환했습니다.",
+        localUnavailable: "로컬 상태 확인에서 일시 불가(503)를 반환했습니다.",
         available: "사용 가능",
         unknown: "사용 가능 여부를 확인할 수 없습니다.",
         healthUnknown: "상태를 확인할 수 없습니다.",

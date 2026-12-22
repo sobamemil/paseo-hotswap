@@ -526,3 +526,14 @@ test("SettingsScreen duplicate check only blocks identical provider, model, and 
   assert.match(body, /c\.modeId/);
   assert.match(body, /normalized\.modeId/);
 });
+
+test("StatusScreen renders an unlinked usage badge when remainingPct is null on a healthy model", async () => {
+  const source = (await screen("StatusScreen")).getText();
+  assert.match(source, /t\("health\.usageUnlinked"\)/);
+  const { messages } = await import("../client/i18n.js");
+  for (const lang of ["en", "ko"] as const) {
+    const h = (messages.resources[lang] as typeof messages.resources.en).health;
+    assert.ok(h.usageUnlinked.trim());
+    assert.doesNotMatch(h.usageUnlinked, /[—;~]|<\/?(?:del|s)>/u);
+  }
+});

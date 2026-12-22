@@ -118,12 +118,19 @@ export function HealthLabel({ colors, health, disabled, compact = false }: {
               </Text>
             ))}
           </View>
-        ) : !disabled && health?.remainingPct != null && (
+        ) : !disabled && health?.remainingPct != null ? (
           <Text style={{
             backgroundColor: colors.surface2, color: colors.foreground, paddingVertical: 2,
             paddingHorizontal: 7, borderRadius: 6, fontSize: 12, fontWeight: "600",
           }}>
             {t("health.quota", { value: Math.round(health.remainingPct) })}
+          </Text>
+        ) : !disabled && status === "healthy" && (
+          <Text style={{
+            backgroundColor: colors.surface2, color: colors.foregroundMuted, paddingVertical: 2,
+            paddingHorizontal: 7, borderRadius: 6, fontSize: 12, fontWeight: "500",
+          }}>
+            {t("health.usageUnlinked")}
           </Text>
         )}
       </View>

@@ -7,6 +7,7 @@ import {
   candidateKey, canonicalModelKey, resolveFriendlyDisplay, splitCandidateKey,
   type CatalogProvider, type ModelTier, type RouteCandidate,
 } from "../shared/types";
+import { resolvePrefixedModel } from "./agent-route";
 import { buildCatalog } from "./catalog";
 import {
   appendNotice, createAgentWithImageFallback, extractHandoffImages, hasLiveReplacement, NS,
@@ -236,19 +237,33 @@ function extractParentAgentId(agent: PaseoAgent): string | null {
   return null;
 }
 
-function resolveAgentModel(agent: PaseoAgent, catalog: readonly CatalogProvider[]): string | undefined {
-  const explicit = agent.model?.trim() || agent.runtimeInfo?.model?.trim();
-  if (explicit) {
-    return explicit;
-  }
+function resolveAgentModel(
+  agent: PaseoAgent,
+  catalog: readonly CatalogProvider[],
+  tiers?: readonly ModelTier[],
+): string | undefined {
   const routedTo = agent.metadata?.[NS + "routedTo"];
+  let routedModel: string | undefined;
   if (typeof routedTo === "string") {
     const parsed = splitCandidateKey(routedTo);
     if (parsed && parsed.provider.toLowerCase() === agent.provider.toLowerCase()) {
-      return parsed.model;
+      routedModel = parsed.model;
     }
   }
-  return catalog.find(provider => provider.id.toLowerCase() === agent.provider.toLowerCase())?.models[0]?.id;
+  const catalogEntry = catalog.find(provider => provider.id.toLowerCase() === agent.provider.toLowerCase());
+  const tierModels = tiers
+    ? tiers.flatMap(tier => tier.candidates)
+      .filter(candidate => candidate.provider.toLowerCase() === agent.provider.toLowerCase())
+      .map(candidate => candidate.model)
+    : [];
+  const catalogModels = catalogEntry?.models.map(model => model.id) ?? [];
+  const resolved = resolvePrefixedModel({
+    configuredModel: agent.model,
+    runtimeModel: agent.runtimeInfo?.model,
+    routedModel,
+    fallbackModels: [...tierModels, ...catalogModels],
+  });
+  return resolved ?? catalogEntry?.models[0]?.id;
 }
 
 function isAgentBusy(agent: PaseoAgent): boolean {
@@ -790,7 +805,7 @@ export function createRecoveryScheduler(options: RecoverySchedulerOptions): Reco
       if (!currentProvider) {
         return false;
       }
-      const currentModel = resolveAgentModel(snapshot, catalog);
+      const currentModel = resolveAgentModel(snapshot, catalog, settings.tiers);
       if (!currentModel) {
         return false;
       }
@@ -845,7 +860,7 @@ export function createRecoveryScheduler(options: RecoverySchedulerOptions): Reco
       const latest = (await source.refresh().catch(() => null))?.agent;
       if (runtime.disposed || !latest || latest.archivedAt || latest.internal || latest.status === "closed" ||
         latest.currentModeId !== snapshot.currentModeId || latest.provider !== currentProvider ||
-        resolveAgentModel(latest, catalog) !== currentModel || latest.workspaceId !== snapshot.workspaceId ||
+        resolveAgentModel(latest, catalog, settings.tiers) !== currentModel || latest.workspaceId !== snapshot.workspaceId ||
         latest.cwd !== snapshot.cwd || latest.background !== snapshot.background ||
         extractParentAgentId(latest) !== parentAgentId) {
         return false;
@@ -1163,7 +1178,7 @@ export function createRecoveryScheduler(options: RecoverySchedulerOptions): Reco
           if (Boolean(candidate.background) && !settings.failoverBackgroundAgents) continue;
           if (extractParentAgentId(candidate) && !settings.failoverSubagents) continue;
           if (!candidate.provider) continue;
-          const model = resolveAgentModel(candidate, catalog);
+          const model = resolveAgentModel(candidate, catalog, settings.tiers);
           if (!model) continue;
           const currentCanonical = canonicalModelKey(catalog, candidate.provider, model);
           const meta = candidate.metadata ?? {};
@@ -1318,7 +1333,7 @@ export function createRecoveryScheduler(options: RecoverySchedulerOptions): Reco
         if (!currentProvider) {
           continue;
         }
-        const currentModel = resolveAgentModel(snapshot, catalog);
+        const currentModel = resolveAgentModel(snapshot, catalog, settings.tiers);
         if (!currentModel) {
           continue;
         }

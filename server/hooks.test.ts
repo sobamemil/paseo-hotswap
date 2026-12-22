@@ -2221,3 +2221,59 @@ test("failback chat that completes a normal turn before later hitting a limit is
   assert.equal(cd.resetKnown, true, "normal post-success limit keeps parsed resetKnown");
   assert.ok(Date.parse(cd.expiresAt) <= beforeMs + 10 * 60_000);
 });
+
+test("afterTurn preserves opencode sub-provider prefix when snapshot or runtimeInfo drops it", async t => {
+  const { services, settings, agent, snapshot, store, invoke, dir } = await fixture(t);
+  settings.tiers = [{
+    id: "tier-worker", name: "Worker", localOnly: false, onAllExhausted: "keep_original", fallbackTierId: null,
+    candidates: [
+      { id: "c1", provider: "opencode", model: "aistudio2api/gemini-helium", modeId: "build", enabled: true },
+      { id: "c2", provider: "opencode", model: "deploy/deepseek-v4", modeId: "build", enabled: true },
+    ],
+  }];
+  services.healthProber.getCatalogProviders = async () => [{
+    id: "opencode", label: "OpenCode", status: "available",
+    modes: [{ id: "build", label: "Build", permissionTier: "moderate" }],
+    models: [
+      { id: "aistudio2api/gemini-helium", label: "Gemini Helium", aliases: [], thinkingOptions: [] },
+      { id: "deploy/deepseek-v4", label: "DeepSeek V4", aliases: [], thinkingOptions: [] },
+    ],
+  }];
+
+  // Case 1: snapshot.model lost prefix ("gemini-helium"), routedTo has full prefixed model.
+  agent.provider = "opencode";
+  agent.metadata = { [NS + "routedTo"]: "opencode::aistudio2api/gemini-helium" };
+  snapshot.provider = "opencode";
+  snapshot.model = "gemini-helium";
+  snapshot.runtimeInfo = { provider: "opencode", sessionId: "s1", model: "gemini-helium" };
+  snapshot.currentModeId = "build";
+  snapshot.metadata = { ...agent.metadata };
+  await invoke("agent.turn.after", {
+    agent, turnId: "t-prefix-1",
+    outcome: { kind: "failed", error: { message: "All accounts exhausted" } },
+  });
+  await eventually(() => store.hasHandledTurn(JSON.stringify([agent.id, "t-prefix-1"])));
+  assert.ok(
+    store.isCoolingDown("opencode", "aistudio2api/gemini-helium"),
+    "cooldown must be keyed with sub-provider prefix opencode::aistudio2api/gemini-helium",
+  );
+  assert.equal(store.isCoolingDown("opencode", "gemini-helium"), null);
+
+  // Subsequent preflight for opencode::aistudio2api/gemini-helium must hit the cooldown and reroute.
+  const rerouted = await invoke("agent.create.before", {
+    request: { workspaceId: "ws", config: { provider: "opencode", model: "aistudio2api/gemini-helium", modeId: "build", cwd: dir } },
+  });
+  assert.equal(rerouted?.config.provider, "opencode");
+  assert.equal(rerouted?.config.model, "deploy/deepseek-v4");
+
+  // Case 2: unrouted chat where snapshot.model is bare "gemini-helium" recovers unique prefix from tier.
+  await store.clearAllCooldowns();
+  agent.metadata = {};
+  snapshot.metadata = {};
+  await invoke("agent.turn.after", {
+    agent, turnId: "t-prefix-2",
+    outcome: { kind: "failed", error: { message: "HTTP 429 rate limit" } },
+  });
+  await eventually(() => store.hasHandledTurn(JSON.stringify([agent.id, "t-prefix-2"])));
+  assert.ok(store.isCoolingDown("opencode", "aistudio2api/gemini-helium"));
+});

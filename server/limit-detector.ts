@@ -79,24 +79,59 @@ export function parseResetTimestamp(text: string, observedAt: Date): Date | null
 }
 
 const MAX_SIGNAL_CODE_POINTS = 4096;
+const SIGNAL_HEAD_CODE_POINTS = 2048;
+const SIGNAL_TAIL_CODE_POINTS = MAX_SIGNAL_CODE_POINTS - SIGNAL_HEAD_CODE_POINTS;
+const TOKEN_CHAR = /[\p{L}\p{N}_]/u;
 
-function boundedSignal(text: string) {
-  if (text.length <= MAX_SIGNAL_CODE_POINTS) return text;
-  // Stop iterating at the limit without allocating a copy of the entire diagnostic.
+function takeHeadCodePoints(text: string, limit: number): { slice: string; nextIndex: number } {
   let end = 0;
   let count = 0;
   for (const point of text) {
     end += point.length;
-    if (++count === MAX_SIGNAL_CODE_POINTS) break;
+    if (++count === limit) break;
   }
-  if (end === text.length) return text;
-  const capped = text.slice(0, end);
-  // A whitespace boundary already ends a complete token. Preserve JSON delimiters.
-  if (/\s/.test(text[end])) return capped;
-  const points = Array.from(capped);
-  let keep = points.length;
-  while (keep > 0 && /[\p{L}\p{N}_]/u.test(points[keep - 1])) keep--;
-  return points.slice(0, keep).join("");
+  return { slice: text.slice(0, end), nextIndex: end };
+}
+
+function takeTailCodePoints(text: string, limit: number): { slice: string; startIndex: number } {
+  const windowStart = Math.max(0, text.length - limit * 2 - 2);
+  let start = windowStart;
+  if (start > 0 && text.charCodeAt(start) >= 0xdc00 && text.charCodeAt(start) <= 0xdfff) {
+    start++;
+  }
+  const points = Array.from(text.slice(start));
+  if (points.length <= limit) {
+    return { slice: points.join(""), startIndex: start };
+  }
+  const keptText = points.slice(points.length - limit).join("");
+  return { slice: keptText, startIndex: text.length - keptText.length };
+}
+
+function boundedSignal(text: string): string {
+  if (text.length <= MAX_SIGNAL_CODE_POINTS) return text;
+  // Stop iterating at the limit without allocating a copy of the entire diagnostic.
+  const full = takeHeadCodePoints(text, MAX_SIGNAL_CODE_POINTS);
+  if (full.nextIndex === text.length) return text;
+
+  const head = takeHeadCodePoints(text, SIGNAL_HEAD_CODE_POINTS);
+  let headText = head.slice;
+  if (head.nextIndex < text.length && !/\s/.test(text[head.nextIndex])) {
+    const points = Array.from(headText);
+    let keep = points.length;
+    while (keep > 0 && TOKEN_CHAR.test(points[keep - 1])) keep--;
+    headText = points.slice(0, keep).join("");
+  }
+
+  const tail = takeTailCodePoints(text, SIGNAL_TAIL_CODE_POINTS);
+  let tailText = tail.slice;
+  if (tail.startIndex > 0 && !/\s/.test(text[tail.startIndex - 1])) {
+    const points = Array.from(tailText);
+    let drop = 0;
+    while (drop < points.length && TOKEN_CHAR.test(points[drop])) drop++;
+    tailText = points.slice(drop).join("");
+  }
+
+  return headText + "\n" + tailText;
 }
 
 const paymentStatus = /(?<![\\/])\b(?:HTTP(?:\/\d+(?:\.\d+)?)?|status|code)(?:\s*:\s*|\s+)\(?402\b(?!:\d)|\bError:\s*402:|\b(?:billing|payment|usage|balance)(?:\s+failed)?\s*\(402\)|(?:\b402|\(402\))(?::\s*|\s+)(?:billing|payment|usage|balance)\b/i;
@@ -105,7 +140,7 @@ const patterns: [LimitReason, RegExp][] = [
   ["monthly_allowance", /\b(?:monthly\b.{0,120}\b(?:allowance|quota|limit)|reached your monthly)\b/i],
   ["weekly_limit", /\bweekly (?:usage )?(?:limit|quota)\b/i],
   ["spend_cap", /\b(?:spend(?:ing)? (?:cap|limit)|budget (?:reached|exceeded|exhausted)|out of (?:usage )?credits|credit balance|balance exhausted|insufficient quota|payment required)\b/i],
-  ["quota_exhausted", /\b(?:quota (?:has been )?(?:reached|exceeded|exhausted)|exceeded (?:your )?(?:current |daily |monthly )?quota|resource exhausted|usage limit (?:reached|exceeded)|(?:5|five) ?(?:hours?|h) (?:usage )?limit|you(?:['’]?ve| have)? (?:hit|reached) your (?:usage |session |daily |5 hour |five hour )?limit)\b/i],
+  ["quota_exhausted", /(?:\b(?:quota (?:has been )?(?:reached|exceeded|exhausted)|exceeded (?:your )?(?:current |daily |monthly )?quota|resource exhausted|usage limit (?:reached|exceeded)|(?:5|five) ?(?:hours?|h) (?:usage )?limit|you(?:['’]?ve| have)? (?:hit|reached) your (?:usage |session |daily |5 hour |five hour )?limit|all (?:available )?accounts(?:[^.\n]{0,80})? (?:are )?(?:exhausted|cooling down|in cooldown|rate limited|unavailable)|no (?:available |healthy )?accounts|account pool (?:is )?(?:exhausted|depleted|cooling down|unavailable))\b|사용 가능한? 계정이 (?:모두 대기 상태|없습니다))/i],
   ["rate_limit", /\b(?:rate limit(?:ed|ing)?|too many requests|429)\b/i],
   ["provider_overload", /\b(?:overloaded|529|503|service unavailable|temporarily unavailable|(?:at |over )?capacity)\b/i],
   ["provider_unreachable", /\b(?:ECONNREFUSED|ENOTFOUND|ETIMEDOUT|socket hang up|unresponsive acp process|failed to connect|unknown model key [^:]{1,200}: model not found)\b/i],
@@ -113,16 +148,34 @@ const patterns: [LimitReason, RegExp][] = [
 
 // Without an error event, require an explicit error prefix or a provider notice.
 // HTTP labels and status numbers alone never establish that a completed turn failed.
-const stopNotice = /^(?:\[System Error\]|Error:|unknown model key [\w.-]{1,200}: model not found|(?:Usage )?balance exhausted|You(?:['’]?ve| have)\s+(?:hit|reached)|(?:Monthly|Weekly|Daily|Session|Usage|Rate)\s+(?:allowance|limit|quota)|Quota\s+(?:exceeded|reached|exhausted)|Too many requests|Service unavailable|Temporarily unavailable|Overloaded|Insufficient quota|Credit balance|Spending cap|Budget\s+(?:reached|exceeded|exhausted))(?=$|[\s.,:!(])/i;
+const stopNotice = /^(?:\[[^\]]{1,48}\]\s*)?(?:Error:|unknown model key [\w.-]{1,200}: model not found|(?:Usage )?balance exhausted|You(?:['’]?ve| have)\s+(?:hit|reached)|(?:Monthly|Weekly|Daily|Session|Usage|Rate)\s+(?:allowance|limit|quota)|Quota\s+(?:exceeded|reached|exhausted)|Too many requests|Service unavailable|Temporarily unavailable|Overloaded|Insufficient quota|Credit balance|Spending cap|Budget\s+(?:reached|exceeded|exhausted)|All (?:available )?accounts(?:[^.\n]{0,80})?\s+(?:are\s+)?(?:exhausted|cooling down|in cooldown|rate limited|unavailable)|No (?:available |healthy )?accounts|Account pool\s+(?:is\s+)?(?:exhausted|depleted|cooling down|unavailable)|사용 가능한? 계정이 (?:모두 대기 상태|없습니다))(?=$|[\s.,:!(])/i;
+const bracketedStopPrefix = /^\[[^\]]{1,48}\]\s+\S/;
+const postToolProviderNotice = /^(?:All (?:available )?accounts(?:[^.\n]{0,80})?\s+(?:are\s+)?(?:exhausted|cooling down|in cooldown|rate limited|unavailable)|No (?:available |healthy )?accounts|Account pool\s+(?:is\s+)?(?:exhausted|depleted|cooling down|unavailable)|You(?:['’]?ve| have)\s+(?:hit|reached)\s+your\s+(?:monthly|weekly|daily|5[- ]?hour|five[- ]?hour|usage|session)\s+(?:limit|quota|allowance)|사용 가능한? 계정이 (?:모두 대기 상태|없습니다))(?=$|[\s.,:!(])/i;
 
-function isStopNotice(text: string) {
+function isNonExplanatoryTail(rest: string): boolean {
+  return !/^\s*(?:[:,-]\s*)?(?:(?:exceeded|reached|exhausted|errors?|responses?)\s+)*(?:(?:can|may|could|might)\s+|files?\b|means?|is|are|refers? to|indicates?|occurs?|happens?|explained)\b/i.test(rest);
+}
+
+function isStopNotice(text: string): boolean {
   const trimmed = text.trim();
   if (trimmed.length > 500 || trimmed.includes("```")) return false;
   const message = trimmed.replace(/\s+/g, " ");
-  const prefix = stopNotice.exec(message)?.[0];
-  if (!prefix) return false;
-  const rest = message.slice(prefix.length);
-  return !/^\s*(?:[:,-]\s*)?(?:(?:errors?|responses?)\s+)?(?:(?:can|may|could|might)\s+|files?\b|means?|is|are|refers? to|indicates?|occurs?|happens?|explained)\b/i.test(rest);
+  const matched = stopNotice.exec(message)?.[0];
+  if (matched) {
+    return isNonExplanatoryTail(message.slice(matched.length));
+  }
+  // Allow bracketed system/provider notices like `[System Error] ...` or `[aistudio2api] ...`
+  // as long as the body after the tag is not explanatory prose.
+  const tag = /^\[[^\]]{1,48}\]\s+/.exec(message)?.[0];
+  if (!tag) return false;
+  const body = message.slice(tag.length);
+  return !/\b(?:means?|is|are|refers? to|indicates?|occurs?|happens?|explained)\b/i.test(body);
+}
+
+function isPostToolStopNotice(text: string): boolean {
+  if (!isStopNotice(text)) return false;
+  const message = text.trim().replace(/\s+/g, " ");
+  return bracketedStopPrefix.test(message) || postToolProviderNotice.test(message);
 }
 
 function isItem(item: unknown): item is Record<string, unknown> {
@@ -138,32 +191,42 @@ export function detectLimitFailure(params: {
   const { outcome, turnItems, observedAt = new Date(), includeOverload = true } = params;
   if (outcome.kind === "canceled") return null;
   const signals: { raw: string; normalized: string; isError: boolean }[] = [];
-  function addSignal(text: string, isError = true) {
+  function normalizeText(text: string): { raw: string; normalized: string } {
     const raw = boundedSignal(text);
-    signals.push({ raw, normalized: raw.replace(/[_-]+/g, " ").replace(/\s+/g, " "), isError });
+    return { raw, normalized: raw.replace(/[_-]+/g, " ").replace(/\s+/g, " ") };
   }
-  function addCode(code?: string) {
-    if (code) addSignal(code === "402" ? "HTTP 402" : code);
+  function addEvent(code: string | undefined, message: string | undefined, isError = true) {
+    const codeNorm = code ? normalizeText(code === "402" ? "HTTP 402" : code) : null;
+    const msgNorm = message ? normalizeText(message) : null;
+    // Exclude context/media-budget errors per event (dropping its paired code too) without hiding other events.
+    if ((codeNorm && contextError.test(codeNorm.normalized)) || (msgNorm && contextError.test(msgNorm.normalized))) {
+      return;
+    }
+    if (codeNorm) signals.push({ ...codeNorm, isError });
+    if (msgNorm) signals.push({ ...msgNorm, isError });
   }
   if (outcome.kind === "failed") {
-    addCode(outcome.error.code);
-    addSignal(outcome.error.message);
+    addEvent(outcome.error.code, outcome.error.message, true);
   }
   const items = turnItems.filter(isItem);
   for (const item of items) {
     if (item.type !== "error" && !(item.type === "notification" && item.level !== "info")) continue;
-    if (typeof item.code === "string") addCode(item.code);
-    if (typeof item.message === "string") addSignal(item.message);
-    else if (typeof item.text === "string") addSignal(item.text);
+    const code = typeof item.code === "string" ? item.code : undefined;
+    const message = typeof item.message === "string" ? item.message : typeof item.text === "string" ? item.text : undefined;
+    addEvent(code, message, true);
   }
   const closing = items.at(-1);
   if (closing?.type === "assistant_message" && typeof closing.text === "string") {
-    if (outcome.kind === "failed") addSignal(closing.text);
-    else if (!items.some(item => item.type === "tool_call") && isStopNotice(closing.text)) {
-      addSignal(closing.text, false);
+    if (outcome.kind === "failed") {
+      addEvent(undefined, closing.text, true);
+    } else {
+      const hasToolCall = items.some(item => item.type === "tool_call");
+      if (hasToolCall ? isPostToolStopNotice(closing.text) : isStopNotice(closing.text)) {
+        addEvent(undefined, closing.text, false);
+      }
     }
   }
-  if (signals.some(signal => contextError.test(signal.normalized))) return null;
+  if (signals.length === 0) return null;
   for (const [reason, pattern] of patterns) {
     if (reason === "provider_overload" && !includeOverload) continue;
     for (const { raw, normalized, isError } of signals) {

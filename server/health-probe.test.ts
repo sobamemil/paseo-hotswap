@@ -16,6 +16,8 @@ async function fixture(t: TestContext) {
     paths.push(path);
     if (path === "/timeout") return;
     if (path === "/redirect") response.writeHead(302, { Location: "/not-followed" });
+    else if (path === "/rate-limited") response.writeHead(429);
+    else if (path === "/unavailable") response.writeHead(503);
     else response.writeHead(path === "/error" ? 500 : 200);
     response.end();
   });
@@ -61,6 +63,12 @@ test("HTTP 500 and timeout report an offline probe", { timeout: 3000 }, async t 
       healthy: false, status: "probe_offline", detail: "Local health check unreachable",
     });
   }
+  assert.deepEqual(await prober.check(paseo, "provider", "m", { healthCheckUrl: origin + "/rate-limited" }), {
+    healthy: false, status: "usage_exhausted", detail: "Local health check rate limited (429)",
+  });
+  assert.deepEqual(await prober.check(paseo, "provider", "m", { healthCheckUrl: origin + "/unavailable" }), {
+    healthy: false, status: "provider_unavailable", detail: "Local health check unavailable (503)",
+  });
 });
 
 test("errored providers fail health checks and never enter suggested tiers", async () => {
