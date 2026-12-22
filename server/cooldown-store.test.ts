@@ -256,3 +256,36 @@ test("conditional clear and replace only touch the exact cooldown generation", a
   assert.equal(await store.clearCooldownIf(newer), true);
   assert.deepEqual(store.listActive(now), []);
 });
+
+test("preserveLongerExpiry prevents shorter automatic limits from truncating active cooldowns or manual pauses", async t => {
+  const { store } = await fixture(t);
+  await store.load();
+  const longExpiry = new Date(now.getTime() + 4 * 3600_000);
+  const shortExpiry = new Date(now.getTime() + 12 * 60_000);
+  await store.setCooldown({
+    provider: "opencode", model: "aistudio2api/gemini-4-neon", reason: "quota_exhausted",
+    detail: "daily limit", now, expiresAt: longExpiry, resetKnown: false, preserveLongerExpiry: true,
+  });
+  const shortened = await store.setCooldown({
+    provider: "opencode", model: "aistudio2api/gemini-4-neon", reason: "quota_exhausted",
+    detail: "short proxy timer", now: new Date(now.getTime() + 60_000), expiresAt: shortExpiry,
+    resetKnown: true, preserveLongerExpiry: true,
+  });
+  assert.equal(shortened.expiresAt, longExpiry.toISOString());
+  assert.equal(shortened.resetKnown, false);
+
+  // Manual pause cannot be shortened or downgraded to an automatic reason by a shorter automatic limit.
+  const manualExpiry = new Date(now.getTime() + 6 * 3600_000);
+  await store.setCooldown({
+    provider: "opencode", model: "aistudio2api/gemini-4-neon", reason: "manual",
+    detail: "paused by user", now, expiresAt: manualExpiry, resetKnown: false,
+  });
+  const afterAuto = await store.setCooldown({
+    provider: "opencode", model: "aistudio2api/gemini-4-neon", reason: "rate_limit",
+    detail: "429", now: new Date(now.getTime() + 60_000), expiresAt: shortExpiry,
+    resetKnown: true, preserveLongerExpiry: true,
+  });
+  assert.equal(afterAuto.reason, "manual");
+  assert.equal(afterAuto.expiresAt, manualExpiry.toISOString());
+  assert.equal(afterAuto.resetKnown, false);
+});

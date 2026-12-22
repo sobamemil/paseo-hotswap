@@ -303,3 +303,41 @@ test("a long cut token followed by a delimiter is trimmed in linear time", () =>
 test("an unbroken token cut at the limit is not a signal", () => {
   assert.equal(failed("x_".repeat(2040) + "payment_requiredness_" + "y".repeat(50)), null);
 });
+
+test("multi-timestamp proxy errors prefer the latest future upstream reset over short proxy retries", () => {
+  const at1220 = new Date("2026-12-22T03:20:33.000Z");
+  const planLimitProxy =
+    "All available accounts for model gemini-4-neon are cooling down, earliest available at 2026-12-22T12:32:49+09:00; " +
+    "Plan limit: You've reached your usage limit for this model (resets in 5 hours, 17 minutes).";
+  assert.equal(
+    parseResetTimestamp(planLimitProxy, at1220)?.toISOString(),
+    new Date(at1220.getTime() + (5 * 3600 + 17 * 60) * 1000).toISOString(),
+  );
+
+  const at1234 = new Date("2026-12-22T03:34:48.000Z");
+  const dailyLimitProxy =
+    "All available accounts for model gemini-4-neon are cooling down, earliest available at 2026-12-22T13:32:55+09:00; " +
+    "Daily limit: You exceeded your current quota. Please retry in 4h25m12s. Please try again in 3488s.";
+  assert.equal(
+    parseResetTimestamp(dailyLimitProxy, at1234)?.toISOString(),
+    new Date(at1234.getTime() + (4 * 3600 + 25 * 60 + 12) * 1000).toISOString(),
+  );
+
+  // Past log timestamp is ignored when a future relative reset exists.
+  const loggedError = "[2026-12-22T03:34:47Z] Error 429: Please retry in 2h30m.";
+  assert.equal(
+    parseResetTimestamp(loggedError, at1234)?.toISOString(),
+    new Date(at1234.getTime() + (2 * 3600 + 30 * 60) * 1000).toISOString(),
+  );
+
+  // Across multiple signals, detectLimitFailure picks the latest future reset.
+  const multiSignal = detectLimitFailure({
+    outcome: { kind: "failed", error: { message: "429 earliest available at 2026-12-22T13:32:55+09:00" } },
+    turnItems: [{ type: "error", message: "Quota exceeded. Please retry in 4h25m12s." }],
+    observedAt: at1234,
+  });
+  assert.equal(
+    multiSignal?.resetAt?.toISOString(),
+    new Date(at1234.getTime() + (4 * 3600 + 25 * 60 + 12) * 1000).toISOString(),
+  );
+});

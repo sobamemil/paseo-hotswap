@@ -2176,3 +2176,48 @@ test("same provider and model across orchestrator and reviewer tiers respects mo
   const preflightTiers = store.listHistory().filter(row => row.kind === "preflight_reroute").map(row => row.tierId);
   assert.deepEqual(preflightTiers.sort(), ["tier-orchestrator", "tier-reviewer"]);
 });
+
+test("immediate limit failure on a failback chat triggers bounce backoff with resetKnown=false to stop ping-pong", async t => {
+  const { agent, snapshot, entries, store, invoke, created } = await fixture(t);
+  type Entry = (typeof entries)[number];
+  agent.metadata = { [NS + "failbackFrom"]: "prev-backup-agent", [NS + "tierId"]: "demo", [NS + "maxModeRank"]: 4 };
+  snapshot.currentModeId = "build";
+  snapshot.metadata = { ...agent.metadata };
+  entries.splice(0, entries.length,
+    mock<Entry>({ seqEnd: 1, item: mock<Entry["item"]>({ type: "plugin" }) }),
+    mock<Entry>({ seqEnd: 2, turnId: "t1", item: { type: "user_message", text: "continue work" } }),
+    mock<Entry>({ seqEnd: 3, turnId: "t1", item: { type: "error", message: "HTTP 429 retry in 5m" } }),
+  );
+  const beforeMs = Date.now();
+  await invoke("agent.turn.after", { agent, turnId: "t1", outcome: { kind: "failed", error: { message: "HTTP 429 retry in 5m" } } });
+  await eventually(() => store.hasHandledTurn(JSON.stringify([agent.id, "t1"])));
+  assert.equal(created.length, 1);
+  const cd = store.isCoolingDown("alpha", "m1");
+  assert.ok(cd, "cooldown must be recorded");
+  assert.equal(cd.resetKnown, false, "bounce must suppress timed auto-failback re-probing");
+  assert.ok(
+    Date.parse(cd.expiresAt) >= beforeMs + 59 * 60_000,
+    "first failback bounce must back off at least 60 minutes instead of 5 minutes",
+  );
+});
+
+test("failback chat that completes a normal turn before later hitting a limit is not treated as a bounce", async t => {
+  const { agent, snapshot, entries, store, invoke } = await fixture(t);
+  type Entry = (typeof entries)[number];
+  agent.metadata = { [NS + "failbackFrom"]: "prev-backup-agent", [NS + "tierId"]: "demo", [NS + "maxModeRank"]: 4 };
+  snapshot.currentModeId = "build";
+  snapshot.metadata = { ...agent.metadata };
+  entries.splice(0, entries.length,
+    mock<Entry>({ seqEnd: 1, turnId: "t0", item: { type: "user_message", text: "first turn" } }),
+    mock<Entry>({ seqEnd: 2, turnId: "t0", item: { type: "assistant_message", text: "Finished first turn cleanly." } }),
+    mock<Entry>({ seqEnd: 3, turnId: "t1", item: { type: "user_message", text: "second turn" } }),
+    mock<Entry>({ seqEnd: 4, turnId: "t1", item: { type: "error", message: "HTTP 429 retry in 5m" } }),
+  );
+  const beforeMs = Date.now();
+  await invoke("agent.turn.after", { agent, turnId: "t1", outcome: { kind: "failed", error: { message: "HTTP 429 retry in 5m" } } });
+  await eventually(() => store.hasHandledTurn(JSON.stringify([agent.id, "t1"])));
+  const cd = store.isCoolingDown("alpha", "m1");
+  assert.ok(cd);
+  assert.equal(cd.resetKnown, true, "normal post-success limit keeps parsed resetKnown");
+  assert.ok(Date.parse(cd.expiresAt) <= beforeMs + 10 * 60_000);
+});

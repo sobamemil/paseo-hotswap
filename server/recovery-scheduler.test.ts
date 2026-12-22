@@ -1248,3 +1248,20 @@ test("recovery does not hijack a legacy plan-mode Reviewer-Claude chat when tier
   assert.equal(f.created[0].config.modeId, "plan");
   assert.equal(f.created[0].metadata?.[NS + "tierId"], "tier-reviewer");
 });
+
+test("recordFailbackBounce cancels scheduled recovery, escalates backoff, and resets after a clean turn", async t => {
+  const f = await fixture(t);
+  await f.cooldown(true, 0);
+  assert.notEqual(f.scheduler.getNextScheduledAt(), null);
+
+  const first = f.scheduler.recordFailbackBounce("alpha", "high", f.settings, f.clock.now);
+  assert.equal(first, f.clock.now + 60 * 60_000);
+  assert.equal(f.scheduler.getNextScheduledAt(), null);
+
+  const second = f.scheduler.recordFailbackBounce("alpha", "high", f.settings, f.clock.now);
+  assert.equal(second, f.clock.now + 120 * 60_000);
+
+  f.scheduler.clearFailbackBounce("alpha", "high");
+  const afterClear = f.scheduler.recordFailbackBounce("alpha", "high", f.settings, f.clock.now);
+  assert.equal(afterClear, f.clock.now + 60 * 60_000);
+});

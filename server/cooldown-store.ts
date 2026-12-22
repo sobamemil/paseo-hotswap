@@ -19,6 +19,8 @@ export interface CooldownInput {
   expiresAt: Date;
   now?: Date;
   resetKnown?: boolean;
+  /** When true, never shorten an active cooldown or overwrite a longer manual pause. */
+  preserveLongerExpiry?: boolean;
 }
 
 export interface HandoffRecord {
@@ -196,6 +198,21 @@ export function createCooldownStore(options: { stateDir?: string } = {}): Cooldo
     listHistory: () => state.history.map(e => ({ ...e })),
     setCooldown: input => change(draft => {
       const row = cooldownRow(input);
+      const nowMs = (input.now ?? new Date()).getTime();
+      if (input.preserveLongerExpiry) {
+        const existing = draft.cooldowns.find(c => normalizeKey(c.key) === row.key);
+        const existingExpiresMs = existing ? Date.parse(existing.expiresAt) : NaN;
+        const newExpiresMs = Date.parse(row.expiresAt);
+        if (existing && Number.isFinite(existingExpiresMs) && existingExpiresMs > nowMs) {
+          if (existingExpiresMs > newExpiresMs) {
+            if (existing.reason === "manual") return { ...existing };
+            row.expiresAt = existing.expiresAt;
+            row.resetKnown = existing.resetKnown;
+          } else if (existingExpiresMs === newExpiresMs && !existing.resetKnown) {
+            row.resetKnown = false;
+          }
+        }
+      }
       draft.cooldowns = [row, ...draft.cooldowns.filter(c => normalizeKey(c.key) !== row.key)];
       return row;
     }),

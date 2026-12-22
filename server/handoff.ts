@@ -652,6 +652,7 @@ async function performHandoff(input: HandoffInput, targetReady: () => void): Pro
           now: observedAt,
           expiresAt: computeCooldownExpiry(probeOutcome.detection, settings, observedAt),
           resetKnown: probeOutcome.detection.resetAt !== null && probeOutcome.detection.resetAt > observedAt,
+          preserveLongerExpiry: true,
         });
         await store.recordEvent({
           kind: "cooldown_recorded",

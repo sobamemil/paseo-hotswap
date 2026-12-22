@@ -47,23 +47,35 @@ function wallClock(match: RegExpMatchArray, observedAt: Date): Date | null {
 }
 
 export function parseResetTimestamp(text: string, observedAt: Date): Date | null {
-  const iso = text.match(/\b\d{4}-\d\d-\d\d[T ]\d\d:\d\d(?::\d\d(?:\.\d+)?)?(?:Z|[+-]\d\d:?\d\d)?\b/i);
-  if (iso && Number.isFinite(Date.parse(iso[0]))) return new Date(iso[0]);
-  const epoch = text.match(/\|\s*(\d{13}|\d{10})\b/);
-  if (epoch) return new Date(Number(epoch[1]) * (epoch[1].length === 10 ? 1000 : 1));
-  const relative = text.match(/\b(?:in|after|retry-after:?)\s+((?:\d+(?:\.\d+)?\s*(?:days?|hours?|hrs?|minutes?|mins?|seconds?|secs?|[dhms])(?![a-z])[,\s]*)+)/i);
-  if (relative) {
+  const candidates: Date[] = [];
+  const add = (date: Date | null) => {
+    if (date && Number.isFinite(date.getTime())) candidates.push(date);
+  };
+  for (const iso of text.matchAll(/\b\d{4}-\d\d-\d\d[T ]\d\d:\d\d(?::\d\d(?:\.\d+)?)?(?:Z|[+-]\d\d:?\d\d)?\b/gi)) {
+    const parsed = Date.parse(iso[0]);
+    if (Number.isFinite(parsed)) add(new Date(parsed));
+  }
+  for (const epoch of text.matchAll(/\|\s*(\d{13}|\d{10})\b/g)) {
+    add(new Date(Number(epoch[1]) * (epoch[1].length === 10 ? 1000 : 1)));
+  }
+  for (const relative of text.matchAll(/\b(?:in|after|retry-after:?)\s+((?:\d+(?:\.\d+)?\s*(?:days?|hours?|hrs?|minutes?|mins?|seconds?|secs?|[dhms])(?![a-z])[,\s]*)+)/gi)) {
     let ms = 0;
     for (const part of relative[1].toLowerCase().matchAll(/(\d+(?:\.\d+)?)\s*(?:days?|hours?|hrs?|minutes?|mins?|seconds?|secs?|[dhms])(?![a-z])/g)) {
       const unit = part[0].slice(part[1].length).trim()[0];
       const factor = { d: 86400, h: 3600, m: 60, s: 1 }[unit];
       if (factor) ms += Number(part[1]) * factor * 1000;
     }
-    const reset = new Date(observedAt.getTime() + ms);
-    if (Number.isFinite(reset.getTime())) return reset;
+    if (ms > 0) add(new Date(observedAt.getTime() + ms));
   }
-  const clock = text.match(/\b(?:resets?|try again|available again)(?:\s+at)?\s*:?\s*(?:(Jan\w*|Feb\w*|Mar\w*|Apr\w*|May|Jun\w*|Jul\w*|Aug\w*|Sep\w*|Oct\w*|Nov\w*|Dec\w*)\s+(\d{1,2})(?:st|nd|rd|th)?(?:,?\s+(\d{4}))?(?:\s+at)?\s+)?(\d{1,2})(?::(\d\d))?\s*(am|pm)?\b(?:\s*\(([A-Za-z0-9_+/-]+)\))?/i);
-  return clock && (clock[5] || clock[6]) ? wallClock(clock, observedAt) : null;
+  for (const clock of text.matchAll(/\b(?:resets?|try again|available again)(?:\s+at)?\s*:?\s*(?:(Jan\w*|Feb\w*|Mar\w*|Apr\w*|May|Jun\w*|Jul\w*|Aug\w*|Sep\w*|Oct\w*|Nov\w*|Dec\w*)\s+(\d{1,2})(?:st|nd|rd|th)?(?:,?\s+(\d{4}))?(?:\s+at)?\s+)?(\d{1,2})(?::(\d\d))?\s*(am|pm)?\b(?:\s*\(([A-Za-z0-9_+/-]+)\))?/gi)) {
+    if (clock[5] || clock[6]) add(wallClock(clock, observedAt));
+  }
+  if (candidates.length === 0) return null;
+  const future = candidates.filter(date => date.getTime() > observedAt.getTime());
+  if (future.length > 0) {
+    return future.reduce((latest, current) => current.getTime() > latest.getTime() ? current : latest);
+  }
+  return candidates[0];
 }
 
 const MAX_SIGNAL_CODE_POINTS = 4096;
@@ -156,11 +168,17 @@ export function detectLimitFailure(params: {
     if (reason === "provider_overload" && !includeOverload) continue;
     for (const { raw, normalized, isError } of signals) {
       if (!pattern.test(normalized) && !(isError && reason === "spend_cap" && paymentStatus.test(raw))) continue;
-      // A provider may put the reason in its code and the reset time in its message.
-      let resetAt = parseResetTimestamp(raw, observedAt);
+      // A provider may put the reason in one signal and the real reset time in another.
+      let resetAt: Date | null = null;
       for (const signal of signals) {
-        if (resetAt) break;
-        if (signal.raw !== raw) resetAt = parseResetTimestamp(signal.raw, observedAt);
+        const parsed = parseResetTimestamp(signal.raw, observedAt);
+        if (!parsed) continue;
+        if (!resetAt) {
+          resetAt = parsed;
+        } else if (parsed.getTime() > observedAt.getTime() &&
+          (resetAt.getTime() <= observedAt.getTime() || parsed.getTime() > resetAt.getTime())) {
+          resetAt = parsed;
+        }
       }
       return { reason, resetAt, detail: reason.replaceAll("_", " ") };
     }

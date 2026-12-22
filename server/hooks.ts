@@ -289,6 +289,13 @@ export function registerHooks(
       };
 
       if (!failure) {
+        if (outcome.kind === "completed" && typeof agent.metadata[NS + "failbackFrom"] === "string" &&
+          agent.metadata[NS + "failbackFrom"]) {
+          const prov = agent.provider;
+          const route = relayRoute(agent.metadata[NS + "routedTo"]);
+          const mod = route?.provider.toLowerCase() === prov.toLowerCase() ? route.model : undefined;
+          if (prov && mod) recovery?.clearFailbackBounce(prov, mod);
+        }
         if (!settings.relaySubagentResultToParent || !hasHandoffLineage(agent.metadata) ||
           (outcome.kind !== "completed" && outcome.kind !== "failed")) return;
         const snapshot = (await handle.refresh())?.agent;
@@ -302,16 +309,39 @@ export function registerHooks(
       const snapshot = (await handle.refresh())?.agent;
       const provider = snapshot?.provider ?? agent.provider;
       if (!provider) return;
-      const route = relayRoute({ ...agent.metadata, ...snapshot?.metadata }[NS + "routedTo"]);
+      const mergedMeta = { ...agent.metadata, ...snapshot?.metadata };
+      const route = relayRoute(mergedMeta[NS + "routedTo"]);
       const routeModel = route?.provider.toLowerCase() === provider.toLowerCase() ? route.model : undefined;
       const model = snapshot?.model?.trim() || snapshot?.runtimeInfo?.model?.trim() || routeModel
         || defaultModel(await buildCatalog(paseo, healthProber, { cwd: snapshot?.cwd }), provider);
       if (!model) return;
       recovery?.cancelPendingFailback(agent.id);
       services.recoveryProber?.invalidate(candidateKey(provider, model));
+      let isFailbackBounce = false;
+      if (typeof mergedMeta[NS + "failbackFrom"] === "string" && mergedMeta[NS + "failbackFrom"]) {
+        const historyPage = await handle.timeline.refetch({ direction: "tail", limit: 2, wholeTurns: true }).catch(() => null);
+        const allEntries = historyPage?.entries ?? page.entries;
+        const lastUserIndex = allEntries.findLastIndex(entry => entry.item.type === "user_message");
+        const priorEntries = lastUserIndex >= 0 ? allEntries.slice(0, lastUserIndex) : allEntries;
+        const hasPriorAssistantReply = priorEntries.some(entry =>
+          entry.item.type === "assistant_message" &&
+          typeof entry.item.text === "string" &&
+          entry.item.text.trim().length > 0,
+        );
+        isFailbackBounce = !hasPriorAssistantReply;
+      }
+      const baseExpiry = computeCooldownExpiry(failure, settings, now);
+      let expiresAt = baseExpiry;
+      let resetKnown = failure.resetAt !== null && failure.resetAt > now;
+      if (isFailbackBounce) {
+        const bounceFloorMs = recovery
+          ? recovery.recordFailbackBounce(provider, model, settings, now.getTime())
+          : now.getTime() + Math.max(60, settings.defaultRateLimitCooldownMin * 4) * 60_000;
+        expiresAt = new Date(Math.max(baseExpiry.getTime(), bounceFloorMs));
+        resetKnown = false;
+      }
       const cooldown = await store.setCooldown({ provider, model, now, reason: failure.reason,
-        resetKnown: failure.resetAt !== null && failure.resetAt > now,
-        detail: redactSecrets(failure.detail), expiresAt: computeCooldownExpiry(failure, settings, now) });
+        resetKnown, detail: redactSecrets(failure.detail), expiresAt, preserveLongerExpiry: true });
       await store.recordEvent({ kind: "cooldown_recorded", agentId: agent.id, fromKey: cooldown.key,
         reason: failure.reason, toKey: null, replacementAgentId: null, tierId: null });
       const skippedByPolicy = !settings.midflightFailoverEnabled ||

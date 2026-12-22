@@ -178,6 +178,10 @@ export interface RecoveryScheduler {
   recordUsageReset(observation: UsageResetObservation): void;
   /** A cooldown was cleared early because usage recovered. Queues a failback check. */
   markRecovered(provider: string, model: string): void;
+  /** Records an immediate limit failure on a failback chat and returns the escalated backoff expiry (ms). */
+  recordFailbackBounce(provider: string, model: string, settings: RouterSettings, nowMs?: number): number;
+  /** Clears failback bounce backoff after a restored chat completes a turn normally. */
+  clearFailbackBounce(provider: string, model: string): void;
   clearReset(key: string): void;
   clearAllResets(): void;
   runPendingFailback(agentId: string, paseo?: PaseoApi, lastTurnOutcome?: PluginTurnOutcome): Promise<boolean>;
@@ -323,6 +327,7 @@ export function createRecoveryScheduler(options: RecoverySchedulerOptions): Reco
   const inFlightFailbacks = new Set<string>();
   const keyClearGenerations = new Map<string, number>();
   const consecutiveProbeLimits = new Map<string, number>();
+  const failbackBounces = new Map<string, number>();
   let clearAllGeneration = 0;
   const runtime: SchedulerRuntimeState = {
     paseo: null,
@@ -514,12 +519,40 @@ export function createRecoveryScheduler(options: RecoverySchedulerOptions): Reco
     runtime.usageRecheckTimer = timer;
   }
 
+  function recordFailbackBounce(
+    provider: string,
+    model: string,
+    settings: RouterSettings,
+    nowMs = currentNow(),
+  ): number {
+    const normalized = normalizeCandidateKey(candidateKey(provider, model));
+    const bounces = (failbackBounces.get(normalized) ?? 0) + 1;
+    failbackBounces.set(normalized, bounces);
+    trackedResets.delete("cooldown:" + normalized);
+    trackedResets.delete("usage:" + normalized);
+    recoveryProber.invalidate(normalized);
+    for (const [agentId, pending] of pendingFailbacks) {
+      if (pending.resetKey === normalized) pendingFailbacks.delete(agentId);
+    }
+    scheduleNextTimer();
+    const baseMinutes = Math.max(60, settings.defaultRateLimitCooldownMin * 4);
+    const maxMinutes = Math.max(baseMinutes, settings.defaultMonthlyCooldownHours * 60);
+    const backoffMinutes = Math.min(baseMinutes * (2 ** (bounces - 1)), maxMinutes);
+    return nowMs + backoffMinutes * 60_000;
+  }
+
+  function clearFailbackBounce(provider: string, model: string): void {
+    const normalized = normalizeCandidateKey(candidateKey(provider, model));
+    failbackBounces.delete(normalized);
+  }
+
   function clearReset(key: string): void {
     const normalized = normalizeCandidateKey(key);
     keyClearGenerations.set(normalized, (keyClearGenerations.get(normalized) ?? 0) + 1);
     trackedResets.delete("cooldown:" + normalized);
     trackedResets.delete("usage:" + normalized);
     consecutiveProbeLimits.delete(normalized);
+    failbackBounces.delete(normalized);
     recoveryProber.invalidate(normalized);
     for (const [agentId, pending] of pendingFailbacks) {
       if (pending.resetKey === normalized) pendingFailbacks.delete(agentId);
@@ -532,6 +565,7 @@ export function createRecoveryScheduler(options: RecoverySchedulerOptions): Reco
     trackedResets.clear();
     pendingFailbacks.clear();
     consecutiveProbeLimits.clear();
+    failbackBounces.clear();
     recoveryProber.clearAll();
     clearScheduledTimer();
   }
@@ -570,6 +604,7 @@ export function createRecoveryScheduler(options: RecoverySchedulerOptions): Reco
       now: observedAt,
       expiresAt: new Date(expiresAtMs),
       resetKnown,
+      preserveLongerExpiry: true,
     });
     await store.recordEvent({
       kind: "cooldown_recorded",
@@ -1439,6 +1474,8 @@ export function createRecoveryScheduler(options: RecoverySchedulerOptions): Reco
     },
     recordUsageReset,
     markRecovered,
+    recordFailbackBounce,
+    clearFailbackBounce,
     clearReset,
     clearAllResets,
     runPendingFailback,
